@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use object_builder::{Source, parse};
+use object_builder::{Diagnostic, Interpreter, Source, parse};
 
 const USAGE: &str = concat!("usage: ", env!("CARGO_BIN_NAME"), " [--dump-ast] <source>");
 
@@ -49,9 +49,14 @@ fn main() -> ExitCode {
         eprint!("{}", diagnostic.display(&source));
     }
 
-    if parsed.diagnostics.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    if !parsed.diagnostics.is_empty() {
+        return ExitCode::FAILURE;
     }
+
+    let mut interpreter = Interpreter::new(io::stdout().lock());
+    if let Err(err) = interpreter.run(&parsed.ast) {
+        eprint!("{}", Diagnostic::from(err).display(&source));
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }

@@ -25,7 +25,7 @@ pw_srv = srvpgm(
 srcs = ["pw_wrkcfg.rpgle", "pw_wrkmnu.rpgle"];
 pgms = [];
 for src in srcs {
-    pgms += pgm(stem(src), src, rpg_args = ["alwupd=*yes"], bind_to = pw_srv);
+    pgms += [pgm(stem(src), src, rpg_args = ["alwupd=*yes"], bind_to = pw_srv)];
 }
 x = 1;
 
