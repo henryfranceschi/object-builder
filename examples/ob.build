@@ -1,0 +1,38 @@
+a = { "a1": 10, "a2": 20, "a3": 30 };
+
+# Bound methods
+b = a.type_name;
+println(b());
+
+# Directly invoking it
+println(a.type_name());
+
+# The main service program, most objects depend on this either directly or
+# transitively.
+pw_srv = srvpgm(
+    "pw_srv",
+    "pw_srv1.rpgle",
+    "pw_srv2.rpgle",
+    "pw_srv3.rpgle",
+    # We specify flags like this, anything before the first equal sign is the
+    # keyword, anything after is the value.
+    rpg_args = ["alwupd=*yes", "alwlibupd=*yes", "text='main phl service program'"],
+    include_dirs = ["QRPGLEINC"],
+    bind_src = "QSRVSRC/pw_srv.bnd",
+);
+
+# Compile management programs.
+srcs = ["pw_wrkcfg.rpgle", "pw_wrkmnu.rpgle"];
+pgms = [];
+for src in srcs {
+    pgms += pgm(stem(src), src, rpg_args = ["alwupd=*yes"], bind_to = pw_srv);
+}
+x = 1;
+
+# Array assignment.
+y = [1, 2, 3];
+y[0] = "a";
+
+# Dict assignment.
+z = { "a": 10, "b": 10 };
+z["a"] = 20;
