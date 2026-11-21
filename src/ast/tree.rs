@@ -108,6 +108,7 @@ impl Node {
 
     fn expr(expr: &Expr) -> Self {
         match &expr.kind {
+            ExprKind::Nil => Node::new("nil"),
             ExprKind::Num(n) => Node::new(format!("num {n}")),
             ExprKind::Bool(b) => Node::new(format!("bool {b}")),
             ExprKind::Str(s) => Node::new(format!("str {s:?}")),

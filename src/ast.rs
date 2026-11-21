@@ -100,6 +100,7 @@ impl Expr {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
+    Nil,
     Num(f64),
     Bool(bool),
     Str(String),

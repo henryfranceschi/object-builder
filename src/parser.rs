@@ -375,10 +375,11 @@ impl<'src> Parser<'src> {
             TokenKind::Num => ExprKind::Num(
                 self.text(token.span)
                     .parse()
-                    .expect("number literals are sequences of ASCII digits"),
+                    .expect("number literals are ASCII digits with an optional fractional part"),
             ),
             TokenKind::True => ExprKind::Bool(true),
             TokenKind::False => ExprKind::Bool(false),
+            TokenKind::Nil => ExprKind::Nil,
             kind => {
                 let Some(op) = unary_op(kind) else {
                     return Err(SyntaxError::ExpectedExpression { found: token });
@@ -586,6 +587,7 @@ mod tests {
     fn sexpr(expr: &Expr) -> String {
         let join = |exprs: &mut dyn Iterator<Item = String>| exprs.collect::<Vec<_>>().join(" ");
         match &expr.kind {
+            ExprKind::Nil => "nil".to_owned(),
             ExprKind::Num(n) => n.to_string(),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Str(s) => format!("{s:?}"),
@@ -649,6 +651,8 @@ mod tests {
     fn literals() {
         assert_eq!(expr("42"), "42");
         assert_eq!(expr("true"), "true");
+        assert_eq!(expr("nil"), "nil");
+        assert_eq!(expr("1.5"), "1.5");
         assert_eq!(expr(r#""a b""#), r#""a b""#);
         assert_eq!(expr("[1, [2], ]"), "[1 [2]]");
         assert_eq!(expr("[]"), "[]");

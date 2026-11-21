@@ -115,7 +115,7 @@ impl<'src> Lexer<'src> {
             '!' if self.eat('=') => BangEq,
             '"' => self.string(start)?,
             c if c.is_ascii_digit() => {
-                self.eat_while(|c| c.is_ascii_digit());
+                self.number();
                 Num
             }
             c if is_ident_start(c) => {
@@ -163,6 +163,18 @@ impl<'src> Lexer<'src> {
         }
 
         unknown_escape.map_or(Ok(TokenKind::Str), Err)
+    }
+
+    /// Lexes the rest of a number literal after its first digit: more digits,
+    /// optionally followed by a fractional part. A `.` only starts a fractional
+    /// part when a digit follows it, so `1.foo` is still `1` `.` `foo`.
+    fn number(&mut self) {
+        self.eat_while(|c| c.is_ascii_digit());
+        let mut rest = self.src[self.pos..].chars();
+        if rest.next() == Some('.') && rest.next().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+            self.eat_while(|c| c.is_ascii_digit());
+        }
     }
 
     /// Skips whitespace and `#` comments.
@@ -242,10 +254,10 @@ mod tests {
     #[test]
     fn keywords_and_identifiers() {
         assert_eq!(
-            kinds("not and or true false if elif else for in iffy for_x x1 _ _a"),
+            kinds("not and or true false nil if elif else for in iffy for_x x1 _ _a"),
             [
-                Not, And, Or, True, False, If, Elif, Else, For, In, Ident, Ident, Ident, Ident,
-                Ident,
+                Not, And, Or, True, False, Nil, If, Elif, Else, For, In, Ident, Ident, Ident,
+                Ident, Ident,
             ]
         );
     }
@@ -253,6 +265,26 @@ mod tests {
     #[test]
     fn literals() {
         assert_eq!(kinds(r#"123 "a b" "" "\"\\\n""#), [Num, Str, Str, Str]);
+    }
+
+    #[test]
+    fn numbers() {
+        let spans = |src| {
+            let mut lexer = Lexer::new(src);
+            let mut spans = Vec::new();
+            loop {
+                let token = lexer.next_token().unwrap();
+                if token.kind == Eof {
+                    return spans;
+                }
+                spans.push((token.kind, &src[token.span.range()]));
+            }
+        };
+        assert_eq!(spans("1.5 007.25"), [(Num, "1.5"), (Num, "007.25")]);
+        // A `.` without a digit after it is property access.
+        assert_eq!(spans("1.len"), [(Num, "1"), (Dot, "."), (Ident, "len")]);
+        assert_eq!(spans("1."), [(Num, "1"), (Dot, ".")]);
+        assert_eq!(spans("1.2.3"), [(Num, "1.2"), (Dot, "."), (Num, "3")]);
     }
 
     #[test]

@@ -111,6 +111,7 @@ impl<W: Write> Interpreter<W> {
 
     fn eval(&mut self, expr: &Expr) -> Result<Value> {
         Ok(match &expr.kind {
+            ExprKind::Nil => Value::Nil,
             ExprKind::Num(n) => Value::Num(*n),
             ExprKind::Bool(b) => Value::Bool(*b),
             ExprKind::Str(s) => Value::str(s.as_str()),
@@ -486,11 +487,9 @@ mod tests {
     fn display() {
         // Top-level strings are printed unquoted.
         assert_eq!(eval(r#""top", "level""#), "top level");
-        // `println` returns nil, which has no literal.
-        assert_eq!(
-            run(r#"x = println(); println([x, "s"]);"#).unwrap(),
-            "\n[nil, \"s\"]\n"
-        );
+        assert_eq!(eval(r#"[nil, "s"]"#), r#"[nil, "s"]"#);
+        assert_eq!(eval("println() == nil"), "\ntrue");
+        assert_eq!(eval("0.25 + 1.5"), "1.75");
         assert_eq!(eval(r#"{"b": 1, "a": [true]}"#), r#"{"a": [true], "b": 1}"#);
         assert_eq!(eval("println"), "<function println>");
         assert_eq!(eval(r#""s".len"#), "<method string.len>");
@@ -570,7 +569,7 @@ mod tests {
             "index 1 is out of bounds for an array of length 1"
         );
         assert_eq!(
-            error("[1][1 / 2];"),
+            error("[1][0.5];"),
             "index must be a non-negative whole number, found 0.5"
         );
         assert_eq!(error(r#"x = {}; x["k"];"#), r#"no entry with key "k""#);
