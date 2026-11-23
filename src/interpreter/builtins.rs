@@ -1,10 +1,17 @@
 //! Native functions and methods.
+//!
+//! Each builtin declares its signature: its positional parameters, keyword
+//! arguments and the [`Schema`] of each. Calls are checked against the
+//! signature before the builtin runs, so builtins only have to check what a
+//! schema can't express.
 
 use std::fmt;
 use std::io::Write;
+use std::rc::Rc;
 
 use super::error::RuntimeError;
-use super::value::{Type, Value, to_index};
+use super::schema::{ANY, Field, Mismatch, NUM, PathSegment};
+use super::value::{Dict, Type, Value, to_index};
 use crate::ast::{Ident, Spanned};
 use crate::source::Span;
 
@@ -13,11 +20,133 @@ pub type NativeFn = fn(&mut Context<'_>, Args) -> Result<Value, RuntimeError>;
 /// A function or method implemented in Rust.
 pub struct Builtin {
     pub name: &'static str,
-    /// The number of positional arguments, not counting a method's receiver.
-    pub arity: Arity,
-    /// The keyword arguments accepted; any others are an error.
-    pub keywords: &'static [&'static str],
+    /// Positional parameters, required ones first. A method's receiver is not
+    /// one of them.
+    pub params: &'static [Field],
+    /// Further positional arguments, for variadic builtins. If it is required
+    /// at least one must be given.
+    pub rest: Option<Field>,
+    /// Keyword arguments; any not listed are rejected.
+    pub keywords: &'static [Field],
     pub call: NativeFn,
+}
+
+impl Builtin {
+    /// A builtin taking no arguments.
+    pub const fn new(name: &'static str, call: NativeFn) -> Self {
+        Self {
+            name,
+            params: &[],
+            rest: None,
+            keywords: &[],
+            call,
+        }
+    }
+
+    pub const fn params(self, params: &'static [Field]) -> Self {
+        Self { params, ..self }
+    }
+
+    pub const fn rest(self, rest: Field) -> Self {
+        Self {
+            rest: Some(rest),
+            ..self
+        }
+    }
+
+    pub const fn keywords(self, keywords: &'static [Field]) -> Self {
+        Self { keywords, ..self }
+    }
+
+    pub fn arity(&self) -> Arity {
+        let required = self.params.iter().filter(|p| p.required).count();
+        match self.rest {
+            Some(rest) => Arity::at_least(required + usize::from(rest.required)),
+            None => Arity::range(required, self.params.len()),
+        }
+    }
+
+    /// Checks the arguments of a call against the signature.
+    pub(super) fn bind(
+        &'static self,
+        span: Span,
+        receiver: Option<Value>,
+        positional: Vec<Spanned<Value>>,
+        keywords: Vec<(Ident, Spanned<Value>)>,
+    ) -> Result<Args, RuntimeError> {
+        let arity = self.arity();
+        if !arity.accepts(positional.len()) {
+            return Err(RuntimeError::WrongArgumentCount {
+                function: self.name,
+                arity,
+                found: positional.len(),
+                span,
+            });
+        }
+
+        for (i, arg) in positional.iter().enumerate() {
+            let result = match self.params.get(i) {
+                Some(param) => param.schema.check(&arg.node).map_err(|m| (param, m)),
+                None => {
+                    let rest = self.rest.as_ref().expect("the arity has been checked");
+                    let index = PathSegment::Index(i - self.params.len());
+                    rest.schema.check(&arg.node).map_err(|mut m| {
+                        m.path.insert(0, index);
+                        (rest, m)
+                    })
+                }
+            };
+            result.map_err(|(param, mismatch)| self.mismatch(param, mismatch, arg.span))?;
+        }
+
+        for (i, (keyword, arg)) in keywords.iter().enumerate() {
+            let Some(field) = self.keywords.iter().find(|f| f.name == keyword.name) else {
+                return Err(RuntimeError::UnknownKeyword {
+                    function: self.name,
+                    keyword: keyword.name.clone(),
+                    span: keyword.span,
+                });
+            };
+            if let Some((first, _)) = keywords[..i].iter().find(|(k, _)| k.name == keyword.name) {
+                return Err(RuntimeError::DuplicateKeyword {
+                    keyword: keyword.name.clone(),
+                    span: keyword.span,
+                    first: first.span,
+                });
+            }
+            field
+                .schema
+                .check(&arg.node)
+                .map_err(|mismatch| self.mismatch(field, mismatch, arg.span))?;
+        }
+        if let Some(missing) = self
+            .keywords
+            .iter()
+            .find(|f| f.required && !keywords.iter().any(|(k, _)| k.name == f.name))
+        {
+            return Err(RuntimeError::MissingKeyword {
+                function: self.name,
+                keyword: missing.name,
+                span,
+            });
+        }
+
+        Ok(Args {
+            span,
+            receiver,
+            positional,
+            keywords,
+        })
+    }
+
+    fn mismatch(&self, param: &Field, mismatch: Mismatch, span: Span) -> RuntimeError {
+        RuntimeError::ArgumentMismatch {
+            function: self.name,
+            param: param.name,
+            mismatch,
+            span,
+        }
+    }
 }
 
 impl fmt::Debug for Builtin {
@@ -35,13 +164,6 @@ pub struct Arity {
 }
 
 impl Arity {
-    pub const fn exactly(n: usize) -> Self {
-        Self {
-            min: n,
-            max: Some(n),
-        }
-    }
-
     pub const fn range(min: usize, max: usize) -> Self {
         Self {
             min,
@@ -74,8 +196,7 @@ pub struct Context<'a> {
     pub out: &'a mut dyn Write,
 }
 
-/// The arguments of a call, already checked against the builtin's arity and
-/// keywords.
+/// The arguments of a call, already checked against the builtin's signature.
 #[derive(Debug)]
 pub struct Args {
     /// The whole call expression.
@@ -86,88 +207,82 @@ pub struct Args {
     pub keywords: Vec<(Ident, Spanned<Value>)>,
 }
 
+/// Accessors for arguments whose type the signature guarantees. They panic if
+/// the signature doesn't, as that is a bug in the builtin.
 impl Args {
-    fn receiver(&self) -> &Value {
+    pub fn get(&self, i: usize) -> Option<&Spanned<Value>> {
+        self.positional.get(i)
+    }
+
+    pub fn keyword(&self, name: &str) -> Option<&Spanned<Value>> {
+        self.keywords
+            .iter()
+            .find(|(k, _)| k.name == name)
+            .map(|(_, v)| v)
+    }
+
+    pub fn num(&self, i: usize) -> f64 {
+        match self.positional[i].node {
+            Value::Num(n) => n,
+            ref other => unchecked(Type::Num, other),
+        }
+    }
+
+    pub fn receiver(&self) -> &Value {
         self.receiver
             .as_ref()
             .expect("methods are always called with a receiver")
     }
-}
 
-fn expect_index(arg: &Spanned<Value>) -> Result<usize, RuntimeError> {
-    match arg.node {
-        Value::Num(n) => to_index(n, arg.span),
-        ref other => Err(RuntimeError::TypeMismatch {
-            expected: "number",
-            found: other.ty(),
-            span: arg.span,
-        }),
+    pub fn receiver_str(&self) -> &Rc<str> {
+        match self.receiver() {
+            Value::Str(s) => s,
+            other => unchecked(Type::Str, other),
+        }
+    }
+
+    pub fn receiver_array(&self) -> &Rc<Vec<Value>> {
+        match self.receiver() {
+            Value::Array(items) => items,
+            other => unchecked(Type::Array, other),
+        }
+    }
+
+    pub fn receiver_dict(&self) -> &Rc<Dict> {
+        match self.receiver() {
+            Value::Dict(entries) => entries,
+            other => unchecked(Type::Dict, other),
+        }
     }
 }
 
+fn unchecked(expected: Type, found: &Value) -> ! {
+    panic!(
+        "the signature should guarantee a {expected}, found {}",
+        found.ty()
+    )
+}
+
 /// Functions available as global variables.
-pub static FUNCTIONS: &[Builtin] = &[Builtin {
-    name: "println",
-    arity: Arity::at_least(0),
-    keywords: &[],
-    call: println,
-}];
+pub static FUNCTIONS: &[Builtin] =
+    &[Builtin::new("println", println).rest(Field::optional("values", ANY))];
 
 /// Methods available on every value.
-static ANY_METHODS: &[Builtin] = &[Builtin {
-    name: "type_name",
-    arity: Arity::exactly(0),
-    keywords: &[],
-    call: type_name,
-}];
+static ANY_METHODS: &[Builtin] = &[Builtin::new("type_name", type_name)];
 
 static STRING_METHODS: &[Builtin] = &[
-    Builtin {
-        name: "len",
-        arity: Arity::exactly(0),
-        keywords: &[],
-        call: string_len,
-    },
-    Builtin {
-        name: "substring",
-        arity: Arity::range(1, 2),
-        keywords: &[],
-        call: string_substring,
-    },
+    Builtin::new("len", string_len),
+    Builtin::new("substring", string_substring)
+        .params(&[Field::required("start", NUM), Field::optional("count", NUM)]),
 ];
 
-static ARRAY_METHODS: &[Builtin] = &[Builtin {
-    name: "len",
-    arity: Arity::exactly(0),
-    keywords: &[],
-    call: array_len,
-}];
+static ARRAY_METHODS: &[Builtin] = &[Builtin::new("len", array_len)];
 
 static DICT_METHODS: &[Builtin] = &[
-    Builtin {
-        name: "len",
-        arity: Arity::exactly(0),
-        keywords: &[],
-        call: dict_len,
-    },
-    Builtin {
-        name: "keys",
-        arity: Arity::exactly(0),
-        keywords: &[],
-        call: dict_keys,
-    },
-    Builtin {
-        name: "values",
-        arity: Arity::exactly(0),
-        keywords: &[],
-        call: dict_values,
-    },
-    Builtin {
-        name: "entries",
-        arity: Arity::exactly(0),
-        keywords: &[],
-        call: dict_entries,
-    },
+    Builtin::new("len", dict_len),
+    Builtin::new("keys", dict_keys),
+    Builtin::new("values", dict_values),
+    Builtin::new("entries", dict_entries),
 ];
 
 /// Finds the method `name` of values of type `ty`.
@@ -202,20 +317,18 @@ fn type_name(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
 }
 
 fn string_len(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    let Value::Str(s) = args.receiver() else {
-        unreachable!("string method called on a non-string")
-    };
-    Ok(Value::Num(s.chars().count() as f64))
+    Ok(Value::Num(args.receiver_str().chars().count() as f64))
 }
 
 /// `s.substring(start, count)`: up to `count` characters of `s` from `start`,
 /// or all of them if `count` is omitted.
 fn string_substring(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    let Value::Str(s) = args.receiver() else {
-        unreachable!("string method called on a non-string")
-    };
-    let start = expect_index(&args.positional[0])?;
-    let count = args.positional.get(1).map(expect_index).transpose()?;
+    let s = args.receiver_str();
+    let start = to_index(args.num(0), args.positional[0].span)?;
+    let count = args
+        .get(1)
+        .map(|arg| to_index(args.num(1), arg.span))
+        .transpose()?;
 
     let len = s.chars().count();
     if start > len {
@@ -233,44 +346,152 @@ fn string_substring(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeErr
 }
 
 fn array_len(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    let Value::Array(items) = args.receiver() else {
-        unreachable!("array method called on a non-array")
-    };
-    Ok(Value::Num(items.len() as f64))
+    Ok(Value::Num(args.receiver_array().len() as f64))
 }
 
 fn dict_len(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    let Value::Dict(entries) = args.receiver() else {
-        unreachable!("dict method called on a non-dict")
-    };
-    Ok(Value::Num(entries.len() as f64))
+    Ok(Value::Num(args.receiver_dict().len() as f64))
 }
 
 fn dict_keys(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    let Value::Dict(entries) = args.receiver() else {
-        unreachable!("dict method called on a non-dict")
-    };
+    let keys = args.receiver_dict().keys();
     Ok(Value::array(
-        entries.keys().map(|key| Value::Str(key.clone())).collect(),
+        keys.map(|key| Value::Str(key.clone())).collect(),
     ))
 }
 
 fn dict_values(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    let Value::Dict(entries) = args.receiver() else {
-        unreachable!("dict method called on a non-dict")
-    };
-    Ok(Value::array(entries.values().cloned().collect()))
+    Ok(Value::array(
+        args.receiver_dict().values().cloned().collect(),
+    ))
 }
 
 /// The entries of a dict as `[key, value]` pairs.
 fn dict_entries(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    let Value::Dict(entries) = args.receiver() else {
-        unreachable!("dict method called on a non-dict")
-    };
+    let entries = args.receiver_dict().iter();
     Ok(Value::array(
         entries
-            .iter()
             .map(|(key, value)| Value::array(vec![Value::Str(key.clone()), value.clone()]))
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::schema::{BOOL, STR, Schema};
+
+    #[test]
+    fn signatures_are_well_formed() {
+        let tables = [
+            FUNCTIONS,
+            ANY_METHODS,
+            STRING_METHODS,
+            ARRAY_METHODS,
+            DICT_METHODS,
+        ];
+        for builtin in tables.into_iter().flatten() {
+            let name = builtin.name;
+            assert!(
+                builtin.params.is_sorted_by_key(|p| !p.required),
+                "`{name}` has a required parameter after an optional one"
+            );
+            assert!(
+                builtin
+                    .rest
+                    .is_none_or(|_| builtin.params.iter().all(|p| p.required)),
+                "`{name}` has both optional and rest parameters"
+            );
+            let mut names: Vec<_> = builtin
+                .params
+                .iter()
+                .chain(builtin.rest.as_ref())
+                .chain(builtin.keywords)
+                .map(|f| f.name)
+                .collect();
+            names.sort_unstable();
+            let len = names.len();
+            names.dedup();
+            assert_eq!(names.len(), len, "`{name}` has duplicate parameter names");
+        }
+    }
+
+    /// Exercises the checks with a signature none of the real builtins have yet.
+    #[test]
+    fn bind() {
+        static TARGET: Builtin = Builtin::new("target", |_, _| Ok(Value::Nil))
+            .params(&[Field::required("name", STR)])
+            .rest(Field::required(
+                "sources",
+                Schema::Union(&[STR, Schema::Array(&STR)]),
+            ))
+            .keywords(&[
+                Field::required("library", STR),
+                Field::optional("debug", BOOL),
+            ]);
+
+        let span = Span::default();
+        let arg = |value| Spanned::new(value, span);
+        let kw = |name: &str, value| {
+            (
+                Ident {
+                    name: name.to_owned(),
+                    span,
+                },
+                arg(value),
+            )
+        };
+        let bind = |positional, keywords| {
+            TARGET
+                .bind(span, None, positional, keywords)
+                .map(drop)
+                .map_err(|err| err.to_string())
+        };
+        let library = || kw("library", Value::str("lib"));
+
+        assert_eq!(
+            bind(
+                vec![
+                    arg(Value::str("t")),
+                    arg(Value::str("a.c")),
+                    arg(Value::array(vec![]))
+                ],
+                vec![library(), kw("debug", Value::Bool(true))],
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            bind(vec![arg(Value::str("t"))], vec![library()]),
+            Err("`target` takes at least 2 arguments, but 1 was given".into())
+        );
+        assert_eq!(
+            bind(
+                vec![arg(Value::Num(1.0)), arg(Value::str("a.c"))],
+                vec![library()]
+            ),
+            Err("`target` expects `name` to be string, found number".into())
+        );
+        assert_eq!(
+            bind(
+                vec![
+                    arg(Value::str("t")),
+                    arg(Value::str("a.c")),
+                    arg(Value::array(vec![Value::str("b.c"), Value::Nil])),
+                ],
+                vec![library()],
+            ),
+            Err("`target` expects `sources[1][1]` to be string, found nil".into())
+        );
+        assert_eq!(
+            bind(vec![arg(Value::str("t")), arg(Value::str("a.c"))], vec![]),
+            Err("`target` requires the keyword argument `library`".into())
+        );
+        assert_eq!(
+            bind(
+                vec![arg(Value::str("t")), arg(Value::str("a.c"))],
+                vec![library(), kw("debug", Value::Nil)],
+            ),
+            Err("`target` expects `debug` to be bool, found nil".into())
+        );
+    }
 }

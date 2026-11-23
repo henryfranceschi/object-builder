@@ -2,6 +2,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use super::builtins::Arity;
+use super::schema::{Mismatch, MismatchKind};
 use super::value::Type;
 use crate::ast::BinaryOp;
 use crate::diagnostic::Diagnostic;
@@ -57,6 +58,18 @@ pub enum RuntimeError {
         found: usize,
         span: Span,
     },
+    MissingKeyword {
+        function: &'static str,
+        keyword: &'static str,
+        span: Span,
+    },
+    /// An argument that doesn't match the builtin's signature.
+    ArgumentMismatch {
+        function: &'static str,
+        param: &'static str,
+        mismatch: Mismatch,
+        span: Span,
+    },
     UnknownKeyword {
         function: &'static str,
         keyword: String,
@@ -96,6 +109,8 @@ impl RuntimeError {
             | Self::MissingKey { span, .. }
             | Self::NotCallable { span, .. }
             | Self::WrongArgumentCount { span, .. }
+            | Self::MissingKeyword { span, .. }
+            | Self::ArgumentMismatch { span, .. }
             | Self::UnknownKeyword { span, .. }
             | Self::DuplicateKeyword { span, .. }
             | Self::InvalidAssignTarget { span }
@@ -143,6 +158,31 @@ impl fmt::Display for RuntimeError {
                 "`{function}` takes {arity}, but {found} {} given",
                 if *found == 1 { "was" } else { "were" }
             ),
+            Self::MissingKeyword {
+                function, keyword, ..
+            } => write!(f, "`{function}` requires the keyword argument `{keyword}`"),
+            Self::ArgumentMismatch {
+                function,
+                param,
+                mismatch,
+                ..
+            } => {
+                let path = mismatch.path();
+                match &mismatch.kind {
+                    MismatchKind::Type { expected, found } => write!(
+                        f,
+                        "`{function}` expects `{param}{path}` to be {expected}, found {found}"
+                    ),
+                    MismatchKind::MissingKey(key) => write!(
+                        f,
+                        "`{function}` expects `{param}{path}` to have the key {key:?}"
+                    ),
+                    MismatchKind::UnexpectedKey(key) => write!(
+                        f,
+                        "`{function}` does not accept the key {key:?} in `{param}{path}`"
+                    ),
+                }
+            }
             Self::UnknownKeyword {
                 function, keyword, ..
             } => write!(f, "`{function}` has no keyword argument `{keyword}`"),

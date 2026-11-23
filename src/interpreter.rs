@@ -2,6 +2,7 @@
 
 pub mod builtins;
 mod error;
+pub mod schema;
 mod value;
 
 use std::collections::HashMap;
@@ -11,11 +12,9 @@ use std::rc::Rc;
 pub use error::RuntimeError;
 pub use value::{Dict, Method, Type, Value};
 
-use crate::ast::{
-    Arg, Ast, BinaryOp, Block, Expr, ExprKind, Ident, Spanned, Stmt, StmtKind, UnaryOp,
-};
+use crate::ast::{Arg, Ast, BinaryOp, Block, Expr, ExprKind, Spanned, Stmt, StmtKind, UnaryOp};
 use crate::source::Span;
-use builtins::{Args, Context};
+use builtins::Context;
 use value::to_index;
 
 type Result<T, E = RuntimeError> = std::result::Result<T, E>;
@@ -199,47 +198,16 @@ impl<W: Write> Interpreter<W> {
         };
 
         let mut positional = Vec::new();
-        let mut keywords: Vec<(Ident, Spanned<Value>)> = Vec::new();
+        let mut keywords = Vec::new();
         for arg in args {
-            if let Some(keyword) = &arg.keyword {
-                if !builtin.keywords.contains(&keyword.name.as_str()) {
-                    return Err(RuntimeError::UnknownKeyword {
-                        function: builtin.name,
-                        keyword: keyword.name.clone(),
-                        span: keyword.span,
-                    });
-                }
-                if let Some((first, _)) = keywords.iter().find(|(k, _)| k.name == keyword.name) {
-                    return Err(RuntimeError::DuplicateKeyword {
-                        keyword: keyword.name.clone(),
-                        span: keyword.span,
-                        first: first.span,
-                    });
-                }
-            }
             let value = Spanned::new(self.eval(&arg.value)?, arg.value.span);
             match &arg.keyword {
                 Some(keyword) => keywords.push((keyword.clone(), value)),
                 None => positional.push(value),
             }
         }
-
-        if !builtin.arity.accepts(positional.len()) {
-            return Err(RuntimeError::WrongArgumentCount {
-                function: builtin.name,
-                arity: builtin.arity,
-                found: positional.len(),
-                span,
-            });
-        }
-
+        let args = builtin.bind(span, receiver, positional, keywords)?;
         let mut ctx = Context { out: &mut self.out };
-        let args = Args {
-            span,
-            receiver,
-            positional,
-            keywords,
-        };
         (builtin.call)(&mut ctx, args)
     }
 
@@ -606,5 +574,9 @@ mod tests {
             r#"no entry with key "a""#
         );
         assert_eq!(error("y[0] = 1;"), "undefined variable `y`");
+        assert_eq!(
+            error(r#""ab".substring("1");"#),
+            "`substring` expects `start` to be number, found string"
+        );
     }
 }
