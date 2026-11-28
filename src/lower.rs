@@ -1,0 +1,435 @@
+//! Lowering: turns the targets a build file defines into a build graph that
+//! backends can run without knowing the build language.
+//!
+//! This is where build-wide defaults are applied: every target gets a
+//! library, and its options are the defaults for its command overridden
+//! parameter by parameter by its own. Each target becomes one step, which
+//! runs one complete CL command.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use crate::cl::{self, ClValue, Command, Language, Options};
+use crate::diagnostic::Diagnostic;
+use crate::interpreter::Build;
+use crate::interpreter::target::{Definition, Target, TargetKind};
+use crate::source::Span;
+
+/// What a build creates, and how: steps in an order where each comes after
+/// the steps it depends on.
+#[derive(Debug)]
+pub struct Graph {
+    pub steps: Vec<Step>,
+}
+
+/// Creating one object by running one CL command.
+#[derive(Debug)]
+pub struct Step {
+    pub object: Object,
+    pub command: Invocation,
+    /// The source stream file the command compiles, if it compiles one.
+    pub source: Option<PathBuf>,
+    /// The steps (indices into [`Graph::steps`]) whose objects this one uses.
+    pub inputs: Vec<usize>,
+    /// The member the compiler writes events to, if the command compiles:
+    /// the build reads it for included files and diagnostics.
+    pub events: Option<Member>,
+    /// The target's definition in the build file.
+    pub span: Span,
+}
+
+/// The type of an object the build creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectType {
+    Module,
+    Pgm,
+    Srvpgm,
+}
+
+impl ObjectType {
+    /// The object type, as in `*MODULE`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ObjectType::Module => "*MODULE",
+            ObjectType::Pgm => "*PGM",
+            ObjectType::Srvpgm => "*SRVPGM",
+        }
+    }
+
+    /// The extension of the object in IFS paths, as in `X.MODULE`.
+    fn extension(self) -> &'static str {
+        &self.as_str()[1..]
+    }
+}
+
+impl From<TargetKind> for ObjectType {
+    fn from(kind: TargetKind) -> Self {
+        match kind {
+            TargetKind::Mod => ObjectType::Module,
+            TargetKind::Pgm => ObjectType::Pgm,
+            TargetKind::Srvpgm => ObjectType::Srvpgm,
+        }
+    }
+}
+
+/// An object in a library.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Object {
+    pub lib: Rc<str>,
+    pub name: Rc<str>,
+    pub ty: ObjectType,
+}
+
+impl Object {
+    /// The object's path in the IFS, e.g. `/QSYS.LIB/PWLIB.LIB/PW_SRV.MODULE`.
+    pub fn path(&self) -> String {
+        format!(
+            "/QSYS.LIB/{}.LIB/{}.{}",
+            self.lib,
+            self.name,
+            self.ty.extension()
+        )
+    }
+
+    /// The qualified name, as CL takes it.
+    fn qualified(&self) -> ClValue {
+        ClValue::Raw(self.to_string().into())
+    }
+}
+
+/// Displays the qualified name, e.g. `PWLIB/PW_SRV`.
+impl fmt::Display for Object {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.lib, self.name)
+    }
+}
+
+/// A member of a physical file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub lib: Rc<str>,
+    pub file: &'static str,
+    pub name: Rc<str>,
+}
+
+impl Member {
+    /// The member's path in the IFS, e.g.
+    /// `/QSYS.LIB/PWLIB.LIB/EVFEVENT.FILE/PW_SRV.MBR`.
+    pub fn path(&self) -> String {
+        format!(
+            "/QSYS.LIB/{}.LIB/{}.FILE/{}.MBR",
+            self.lib, self.file, self.name
+        )
+    }
+}
+
+/// A CL command with all its parameters.
+#[derive(Debug)]
+pub struct Invocation {
+    pub command: &'static Command,
+    /// Parameters in the order they are written: the ones the build manages,
+    /// then the options by name.
+    pub params: Vec<(Rc<str>, ClValue)>,
+}
+
+/// Writes the command as CL, e.g. `CRTPGM PGM(PWLIB/MAIN) MODULE(PWLIB/MAIN)`.
+impl fmt::Display for Invocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.command.name)?;
+        for (param, value) in &self.params {
+            write!(f, " {param}({value})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Lowers `build`, resolving relative source paths against `source_dir`.
+///
+/// Reports every problem found rather than stopping at the first.
+pub fn lower(build: &Build, source_dir: &Path) -> Result<Graph, Vec<Diagnostic>> {
+    let mut lowering = Lowering {
+        build,
+        source_dir,
+        steps: Vec::new(),
+        indices: HashMap::new(),
+        defined: HashMap::new(),
+        errors: Vec::new(),
+    };
+    for target in build.targets() {
+        lowering.target(target);
+    }
+    if lowering.errors.is_empty() {
+        Ok(Graph {
+            steps: lowering.steps,
+        })
+    } else {
+        Err(lowering.errors)
+    }
+}
+
+struct Lowering<'a> {
+    build: &'a Build,
+    source_dir: &'a Path,
+    steps: Vec<Step>,
+    /// The step of each target lowered so far, by address.
+    indices: HashMap<*const Target, usize>,
+    /// The definition of each object, to reject duplicates that only show
+    /// once the default library is applied.
+    defined: HashMap<Object, Span>,
+    errors: Vec<Diagnostic>,
+}
+
+impl Lowering<'_> {
+    fn target(&mut self, target: &Rc<Target>) {
+        let Some(object) = self.object(target) else {
+            return;
+        };
+        if let Some(&first) = self.defined.get(&object) {
+            self.errors.push(
+                Diagnostic::error(
+                    target.span,
+                    format!(
+                        "{} `{object}` is already defined (with the default library)",
+                        target.kind()
+                    ),
+                )
+                .with_label(first, "first defined here"),
+            );
+            return;
+        }
+        self.defined.insert(object.clone(), target.span);
+
+        let step = match &target.definition {
+            Definition::Mod(module) => {
+                let command = module.language.command();
+                let source = self.source_dir.join(&*module.source);
+                let mut params = match module.language {
+                    Language::Sqlrpgle => vec![
+                        param("OBJ", object.qualified()),
+                        param("OBJTYPE", raw("*MODULE")),
+                    ],
+                    _ => vec![param("MODULE", object.qualified())],
+                };
+                params.push(param("SRCSTMF", self.path(&source)));
+                params.extend(self.options(command, &module.options));
+                Step {
+                    events: Some(Member {
+                        lib: object.lib.clone(),
+                        file: "EVFEVENT",
+                        name: object.name.clone(),
+                    }),
+                    object,
+                    command: Invocation { command, params },
+                    source: Some(source),
+                    inputs: Vec::new(),
+                    span: target.span,
+                }
+            }
+            Definition::Pgm(program) | Definition::Srvpgm(program) => {
+                let (command, name_param) = match target.kind() {
+                    TargetKind::Pgm => (&cl::CRTPGM, "PGM"),
+                    _ => (&cl::CRTSRVPGM, "SRVPGM"),
+                };
+                let mut inputs = Vec::new();
+                let mut modules = Vec::new();
+                for module in &program.modules {
+                    // A module that failed to lower has been reported.
+                    let Some(&index) = self.indices.get(&Rc::as_ptr(module)) else {
+                        return;
+                    };
+                    inputs.push(index);
+                    modules.push(self.steps[index].object.qualified());
+                }
+                let mut params = vec![
+                    param(name_param, object.qualified()),
+                    param("MODULE", ClValue::List(modules)),
+                ];
+                let mut options = self.options(command, &program.options);
+                // Without binder source, which isn't supported yet, a service
+                // program can only export everything.
+                if command == &cl::CRTSRVPGM && !options.iter().any(|(p, _)| &**p == "EXPORT") {
+                    params.push(param("EXPORT", raw("*ALL")));
+                }
+                params.append(&mut options);
+                Step {
+                    object,
+                    command: Invocation { command, params },
+                    source: None,
+                    inputs,
+                    events: None,
+                    span: target.span,
+                }
+            }
+        };
+        self.indices.insert(Rc::as_ptr(target), self.steps.len());
+        self.steps.push(step);
+    }
+
+    /// The object `target` creates, in its own library or the default one.
+    fn object(&mut self, target: &Target) -> Option<Object> {
+        let lib = target
+            .lib
+            .clone()
+            .or_else(|| self.build.defaults().lib.as_ref().map(|l| l.node.clone()));
+        let Some(lib) = lib else {
+            self.errors.push(Diagnostic::error(
+                target.span,
+                format!(
+                    "{} `{}` has no library: give it one with `lib = ...`, or set a \
+                     default with `defaults(lib = ...)`",
+                    target.kind(),
+                    target.name
+                ),
+            ));
+            return None;
+        };
+        Some(Object {
+            lib,
+            name: target.name.clone(),
+            ty: target.kind().into(),
+        })
+    }
+
+    /// A path as a CL string.
+    fn path(&self, path: &Path) -> ClValue {
+        ClValue::Quoted(path.to_string_lossy().into())
+    }
+
+    /// The parameters for `command` from the defaults and a target's
+    /// `options`, which override the defaults, plus `*EVENTF` if the command
+    /// compiles.
+    fn options(&self, command: &Command, options: &Options) -> Vec<(Rc<str>, ClValue)> {
+        let mut merged = self
+            .build
+            .defaults()
+            .options
+            .get(command.name)
+            .map(|defaults| defaults.node.clone())
+            .unwrap_or_default();
+        merged.extend(options.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if command.compiles {
+            let option = merged.remove("OPTION");
+            merged.insert("OPTION".into(), with_eventf(option));
+        }
+        merged.into_iter().collect()
+    }
+}
+
+/// An OPTION value with `*EVENTF` added, unless it is already there.
+fn with_eventf(option: Option<ClValue>) -> ClValue {
+    let eventf = raw("*EVENTF");
+    match option {
+        None => eventf,
+        Some(value) if value.contains_raw("*EVENTF") => value,
+        Some(ClValue::List(mut items)) => {
+            items.push(eventf);
+            ClValue::List(items)
+        }
+        Some(value) => ClValue::List(vec![value, eventf]),
+    }
+}
+
+fn param(name: &str, value: ClValue) -> (Rc<str>, ClValue) {
+    (name.into(), value)
+}
+
+fn raw(value: &str) -> ClValue {
+    ClValue::Raw(value.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Interpreter, parse};
+
+    fn lower_src(src: &str) -> Result<Graph, Vec<String>> {
+        let parsed = parse(src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut interpreter = Interpreter::new(std::io::sink());
+        interpreter.run(&parsed.ast).unwrap();
+        lower(interpreter.build(), Path::new("/home/me/proj"))
+            .map_err(|errors| errors.into_iter().map(|d| d.message).collect())
+    }
+
+    fn commands(src: &str) -> Vec<String> {
+        let graph = lower_src(src).unwrap();
+        graph.steps.iter().map(|s| s.command.to_string()).collect()
+    }
+
+    #[test]
+    fn program_with_defaults() {
+        let graph = lower_src(
+            r#"defaults(lib = "pwlib", rpgle = {"dbgview": "*source", "tgtrls": "V7R4M0"},
+                        srvpgm = {"actgrp": "*caller"});
+               shared = mod("shared", "src/shared.sqlrpgle", lib = "other");
+               srvpgm("srv", "main.rpgle", shared, rpgle = {"dbgview": "*all", "option": "*srcstmt"},
+                      options = {"text": quoted("a service program")});"#,
+        )
+        .unwrap();
+        let commands: Vec<_> = graph.steps.iter().map(|s| s.command.to_string()).collect();
+        assert_eq!(
+            commands,
+            [
+                "CRTSQLRPGI OBJ(OTHER/SHARED) OBJTYPE(*MODULE) \
+                 SRCSTMF('/home/me/proj/src/shared.sqlrpgle') OPTION(*EVENTF)",
+                "CRTRPGMOD MODULE(PWLIB/MAIN) SRCSTMF('/home/me/proj/main.rpgle') \
+                 DBGVIEW(*all) OPTION(*srcstmt *EVENTF) TGTRLS(V7R4M0)",
+                "CRTSRVPGM SRVPGM(PWLIB/SRV) MODULE(PWLIB/MAIN OTHER/SHARED) EXPORT(*ALL) \
+                 ACTGRP(*caller) TEXT('a service program')",
+            ]
+        );
+        let srv = &graph.steps[2];
+        assert_eq!(srv.inputs, [1, 0]);
+        assert_eq!(srv.object.path(), "/QSYS.LIB/PWLIB.LIB/SRV.SRVPGM");
+        assert_eq!(srv.events, None);
+        let main = &graph.steps[1];
+        assert_eq!(
+            main.events.as_ref().map(Member::path).as_deref(),
+            Some("/QSYS.LIB/PWLIB.LIB/EVFEVENT.FILE/MAIN.MBR")
+        );
+        assert_eq!(
+            main.source.as_deref(),
+            Some(Path::new("/home/me/proj/main.rpgle"))
+        );
+    }
+
+    #[test]
+    fn eventf_is_added_once() {
+        assert_eq!(
+            commands(
+                r#"mod("a", "/abs/a.c", lib = "l", options = {"option": ["*show", "*eventf"]});
+                   pgm("p", "p.clle", lib = "l", options = {"option": "*dupproc"});
+                   srvpgm("s", "s.rpgle", lib = "l", options = {"export": "*srcfile"});"#
+            ),
+            [
+                "CRTCMOD MODULE(L/A) SRCSTMF('/abs/a.c') OPTION(*show *eventf)",
+                "CRTCLMOD MODULE(L/P) SRCSTMF('/home/me/proj/p.clle') OPTION(*EVENTF)",
+                "CRTPGM PGM(L/P) MODULE(L/P) OPTION(*dupproc)",
+                "CRTRPGMOD MODULE(L/S) SRCSTMF('/home/me/proj/s.rpgle') OPTION(*EVENTF)",
+                "CRTSRVPGM SRVPGM(L/S) MODULE(L/S) EXPORT(*srcfile)",
+            ]
+        );
+    }
+
+    #[test]
+    fn errors() {
+        assert_eq!(
+            lower_src(r#"mod("a", "a.rpgle"); pgm("p", "p.rpgle");"#).unwrap_err(),
+            [
+                "mod `A` has no library: give it one with `lib = ...`, or set a default \
+                 with `defaults(lib = ...)`",
+                "mod `P` has no library: give it one with `lib = ...`, or set a default \
+                 with `defaults(lib = ...)`",
+                "pgm `P` has no library: give it one with `lib = ...`, or set a default \
+                 with `defaults(lib = ...)`",
+            ]
+        );
+        assert_eq!(
+            lower_src(r#"defaults(lib = "x"); mod("a", "a.rpgle"); mod("a", "a.c", lib = "X");"#)
+                .unwrap_err(),
+            ["mod `X/A` is already defined (with the default library)"]
+        );
+    }
+}

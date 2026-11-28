@@ -5,6 +5,7 @@ pub mod cl;
 pub mod diagnostic;
 pub mod interpreter;
 pub mod lexer;
+pub mod lower;
 pub mod parser;
 pub mod source;
 pub mod token;

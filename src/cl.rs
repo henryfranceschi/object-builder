@@ -23,7 +23,7 @@ pub enum ClValue {
 
 impl ClValue {
     /// Whether `value` appears as a raw value, ignoring case.
-    fn contains_raw(&self, value: &str) -> bool {
+    pub fn contains_raw(&self, value: &str) -> bool {
         match self {
             ClValue::Raw(raw) => raw.eq_ignore_ascii_case(value),
             ClValue::Quoted(_) => false,
