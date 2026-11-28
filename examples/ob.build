@@ -11,7 +11,10 @@ println(a.type_name());
 # options override these parameter by parameter.
 defaults(
     lib = "pwlib",
-    rpgle = {"dbgview": "*source", "incdir": [quoted("QRPGLEINC")]},
+    # Searched after a module's own include_dirs; relative paths are relative
+    # to this file.
+    include_dirs = ["QRPGLEINC"],
+    rpgle = {"dbgview": "*source"},
 );
 
 # The main service program, most objects depend on this either directly or

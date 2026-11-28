@@ -213,6 +213,12 @@ impl Lowering<'_> {
                     _ => vec![param("MODULE", object.qualified())],
                 };
                 params.push(param("SRCSTMF", self.path(&source)));
+                if command.include_dirs {
+                    let dirs = self.include_dirs(&module.include_dirs);
+                    if !dirs.is_empty() {
+                        params.push(param("INCDIR", ClValue::List(dirs)));
+                    }
+                }
                 params.extend(self.options(command, &module.options));
                 Step {
                     events: Some(Member {
@@ -295,6 +301,20 @@ impl Lowering<'_> {
     /// A path as a CL string.
     fn path(&self, path: &Path) -> ClValue {
         ClValue::Quoted(path.to_string_lossy().into())
+    }
+
+    /// A module's include directories followed by the build-wide ones,
+    /// resolved against the source directory, each once, in search order.
+    fn include_dirs(&self, own: &[Rc<str>]) -> Vec<ClValue> {
+        let defaults = self.build.defaults().include_dirs.as_ref();
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for dir in own.iter().chain(defaults.into_iter().flat_map(|d| &d.node)) {
+            let dir = self.source_dir.join(&**dir);
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs.iter().map(|dir| self.path(dir)).collect()
     }
 
     /// The parameters for `command` from the defaults and a target's
@@ -409,6 +429,28 @@ mod tests {
                 "CRTPGM PGM(L/P) MODULE(L/P) OPTION(*dupproc)",
                 "CRTRPGMOD MODULE(L/S) SRCSTMF('/home/me/proj/s.rpgle') OPTION(*EVENTF)",
                 "CRTSRVPGM SRVPGM(L/S) MODULE(L/S) EXPORT(*srcfile)",
+            ]
+        );
+    }
+
+    #[test]
+    fn include_dirs() {
+        assert_eq!(
+            commands(
+                r#"defaults(lib = "l", include_dirs = ["inc", "/shared/inc"]);
+                   mod("a", "a.rpgle", include_dirs = ["/shared/inc", "a/inc"]);
+                   pgm("p", "p.sqlrpgle", "q.cblle", include_dirs = ["p/inc"]);
+                   mod("c", "c.c");"#
+            ),
+            [
+                "CRTRPGMOD MODULE(L/A) SRCSTMF('/home/me/proj/a.rpgle') \
+                 INCDIR('/shared/inc' '/home/me/proj/a/inc' '/home/me/proj/inc') OPTION(*EVENTF)",
+                "CRTSQLRPGI OBJ(L/P) OBJTYPE(*MODULE) SRCSTMF('/home/me/proj/p.sqlrpgle') \
+                 INCDIR('/home/me/proj/p/inc' '/home/me/proj/inc' '/shared/inc') OPTION(*EVENTF)",
+                "CRTCBLMOD MODULE(L/Q) SRCSTMF('/home/me/proj/q.cblle') OPTION(*EVENTF)",
+                "CRTPGM PGM(L/P) MODULE(L/P L/Q)",
+                "CRTCMOD MODULE(L/C) SRCSTMF('/home/me/proj/c.c') \
+                 INCDIR('/home/me/proj/inc' '/shared/inc') OPTION(*EVENTF)",
             ]
         );
     }

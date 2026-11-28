@@ -69,6 +69,9 @@ pub struct Module {
     pub language: Language,
     /// Parameters for the language's compile command.
     pub options: Options,
+    /// Directories to search for included files, as given, before the
+    /// build-wide ones.
+    pub include_dirs: Vec<Rc<str>>,
 }
 
 #[derive(Debug)]
@@ -115,6 +118,8 @@ type TargetKey = (TargetKind, Rc<str>, Option<Rc<str>>);
 #[derive(Debug, Default)]
 pub struct Defaults {
     pub lib: Option<Spanned<Rc<str>>>,
+    /// Directories to search for included files after a module's own.
+    pub include_dirs: Option<Spanned<Vec<Rc<str>>>>,
     /// Options for each command, keyed by the command's name.
     pub options: BTreeMap<&'static str, Spanned<Options>>,
 }
@@ -176,6 +181,7 @@ pub const SOURCES: Schema = Schema::Union(&[
 ]);
 
 const LIB: Field = Field::optional("lib", STR);
+const INCLUDE_DIRS: Field = Field::optional("include_dirs", Schema::Array(&STR));
 
 /// Options for each language, in the order of [`Language::ALL`].
 const LANGUAGE_OPTIONS: [Field; 6] = [
@@ -187,13 +193,14 @@ const LANGUAGE_OPTIONS: [Field; 6] = [
     Field::optional("cblle", OPTIONS),
 ];
 
-pub const MOD_KEYWORDS: &[Field] = &[LIB, Field::optional("options", OPTIONS)];
+pub const MOD_KEYWORDS: &[Field] = &[LIB, INCLUDE_DIRS, Field::optional("options", OPTIONS)];
 
 pub const PROGRAM_KEYWORDS: &[Field] =
-    &with_language_options::<2, 8>([LIB, Field::optional("options", OPTIONS)]);
+    &with_language_options::<3, 9>([LIB, INCLUDE_DIRS, Field::optional("options", OPTIONS)]);
 
-pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<3, 9>([
+pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<4, 10>([
     LIB,
+    INCLUDE_DIRS,
     Field::optional("pgm", OPTIONS),
     Field::optional("srvpgm", OPTIONS),
 ]);
@@ -215,7 +222,7 @@ const fn with_language_options<const N: usize, const M: usize>(fields: [Field; N
     all
 }
 
-/// `mod(name, source, lib =, options =)`: a module compiled from a source
+/// `mod(name, source, lib =, include_dirs =, options =)`: a module compiled from a source
 /// file, in the language its extension names.
 pub fn define_mod(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     let name = object_name(&args.positional[0])?;
@@ -228,6 +235,7 @@ pub fn define_mod(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeErr
         source: path.clone(),
         language,
         options,
+        include_dirs: include_dirs(&args)?,
     };
     let target = ctx.build.define(Target {
         name,
@@ -238,11 +246,12 @@ pub fn define_mod(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeErr
     Ok(Value::Target(target))
 }
 
-/// `pgm(name, sources..., lib =, options =, rpgle =, ...)`: a program bound
-/// from modules.
+/// `pgm(name, sources..., lib =, include_dirs =, options =, rpgle =, ...)`:
+/// a program bound from modules.
 ///
 /// A source path is shorthand for a module named after the file, in the
-/// program's library, with the program's options for the source's language.
+/// program's library, with the program's include directories and its options
+/// for the source's language.
 pub fn define_pgm(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_program(ctx, args, TargetKind::Pgm)
 }
@@ -265,6 +274,7 @@ fn define_program(
         _ => &cl::CRTSRVPGM,
     };
     let options = keyword_options(&args, "options", command)?;
+    let include_dirs = include_dirs(&args)?;
     let language_options = Language::ALL
         .into_iter()
         .map(|l| Ok((l, keyword_options(&args, l.name(), l.command())?)))
@@ -284,6 +294,7 @@ fn define_program(
                     source: path.clone(),
                     language,
                     options: language_options[&language].clone(),
+                    include_dirs: include_dirs.clone(),
                 };
                 ctx.build.define(Target {
                     name: module_name(path, span)?,
@@ -320,9 +331,10 @@ fn define_program(
     Ok(Value::Target(target))
 }
 
-/// `defaults(lib =, pgm =, srvpgm =, rpgle =, ...)`: sets build-wide
-/// defaults: the library of targets that don't give one, and options for each
-/// command, which a target's own options override parameter by parameter.
+/// `defaults(lib =, include_dirs =, pgm =, srvpgm =, rpgle =, ...)`: sets
+/// build-wide defaults: the library of targets that don't give one, include
+/// directories searched after a module's own, and options for each command,
+/// which a target's own options override parameter by parameter.
 ///
 /// Each default can only be set once, so that where the call is doesn't
 /// matter.
@@ -335,6 +347,14 @@ pub fn defaults(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError
                 None => {
                     let lib = object_name(value)?;
                     defaults.lib = Some(Spanned::new(lib, keyword.span));
+                    None
+                }
+            },
+            "include_dirs" => match &defaults.include_dirs {
+                Some(first) => Some(first.span),
+                None => {
+                    let dirs = paths(value)?;
+                    defaults.include_dirs = Some(Spanned::new(dirs, keyword.span));
                     None
                 }
             },
@@ -395,6 +415,27 @@ fn object_name(arg: &Spanned<Value>) -> Result<Rc<str>, RuntimeError> {
 
 fn lib(args: &Args) -> Result<Option<Rc<str>>, RuntimeError> {
     args.keyword("lib").map(object_name).transpose()
+}
+
+fn include_dirs(args: &Args) -> Result<Vec<Rc<str>>, RuntimeError> {
+    args.keyword("include_dirs").map_or(Ok(Vec::new()), paths)
+}
+
+/// An array of paths, which must not be empty.
+fn paths(arg: &Spanned<Value>) -> Result<Vec<Rc<str>>, RuntimeError> {
+    let Value::Array(items) = &arg.node else {
+        unreachable!(
+            "the signature should guarantee an array, found {}",
+            arg.node.ty()
+        );
+    };
+    items
+        .iter()
+        .map(|item| match string(item) {
+            path if path.is_empty() => Err(invalid(arg.span, "a path can't be empty".to_owned())),
+            path => Ok(path.clone()),
+        })
+        .collect()
 }
 
 /// The name of the module made from a source given to a program: its file
@@ -707,6 +748,20 @@ mod tests {
         assert_eq!(
             error(r#"defaults(lib = "a"); defaults(rpgle = {}, lib = "b");"#),
             "the default `lib` is already set"
+        );
+        assert_eq!(
+            error(r#"mod("a", "a.rpgle", options = {"incdir": [quoted("inc")]});"#),
+            "the CRTRPGMOD parameter `INCDIR` can't be set in options: include directories are \
+             given with `include_dirs`, so the build can resolve them against the build file's \
+             directory"
+        );
+        assert_eq!(
+            error(r#"defaults(include_dirs = [""]);"#),
+            "a path can't be empty"
+        );
+        assert_eq!(
+            error(r#"defaults(include_dirs = []); defaults(include_dirs = ["x"]);"#),
+            "the default `include_dirs` is already set"
         );
         assert_eq!(
             error(r#"defaults(rpgle = {}); defaults(rpgle = {});"#),

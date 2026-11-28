@@ -132,6 +132,9 @@ pub struct Command {
     /// Whether the command compiles source, in which case the build adds
     /// `*EVENTF` to its OPTION parameter and reads the events file.
     pub compiles: bool,
+    /// Whether the command takes include directories (INCDIR), which the
+    /// build sets from `include_dirs`.
+    pub include_dirs: bool,
 }
 
 impl Command {
@@ -159,27 +162,37 @@ impl Command {
 const MODULE_NAME: &str = "the module's name and library come from the target";
 const SOURCE: &str = "the source comes from the target";
 const STREAM_FILES: &str = "sources must be IFS stream files, given as the target's source";
+const INCLUDE_DIRS: &str = "include directories are given with `include_dirs`, so the build can resolve them \
+     against the build file's directory";
 
 const MODULE_RESERVED: &[(&str, &str)] = &[
     ("MODULE", MODULE_NAME),
     ("SRCSTMF", SOURCE),
     ("SRCFILE", STREAM_FILES),
     ("SRCMBR", STREAM_FILES),
+    ("INCDIR", INCLUDE_DIRS),
 ];
 
-const fn compiler(name: &'static str) -> Command {
+const fn compiler(name: &'static str, include_dirs: bool) -> Command {
     Command {
         name,
-        reserved: MODULE_RESERVED,
+        // Without include directories, INCDIR is the last reserved parameter.
+        reserved: if include_dirs {
+            MODULE_RESERVED
+        } else {
+            MODULE_RESERVED.split_last().unwrap().1
+        },
         compiles: true,
+        include_dirs,
     }
 }
 
-pub static CRTRPGMOD: Command = compiler("CRTRPGMOD");
-pub static CRTCLMOD: Command = compiler("CRTCLMOD");
-pub static CRTCMOD: Command = compiler("CRTCMOD");
-pub static CRTCPPMOD: Command = compiler("CRTCPPMOD");
-pub static CRTCBLMOD: Command = compiler("CRTCBLMOD");
+pub static CRTRPGMOD: Command = compiler("CRTRPGMOD", true);
+pub static CRTCLMOD: Command = compiler("CRTCLMOD", true);
+pub static CRTCMOD: Command = compiler("CRTCMOD", true);
+pub static CRTCPPMOD: Command = compiler("CRTCPPMOD", true);
+// TODO: check whether CRTCBLMOD takes INCDIR on the releases we target.
+pub static CRTCBLMOD: Command = compiler("CRTCBLMOD", false);
 
 pub static CRTSQLRPGI: Command = Command {
     name: "CRTSQLRPGI",
@@ -189,8 +202,10 @@ pub static CRTSQLRPGI: Command = Command {
         ("SRCSTMF", SOURCE),
         ("SRCFILE", STREAM_FILES),
         ("SRCMBR", STREAM_FILES),
+        ("INCDIR", INCLUDE_DIRS),
     ],
     compiles: true,
+    include_dirs: true,
 };
 
 const MODULES: &str = "the modules come from the program's sources";
@@ -204,6 +219,7 @@ pub static CRTPGM: Command = Command {
         ("BNDSRVPGM", BINDING),
     ],
     compiles: false,
+    include_dirs: false,
 };
 
 const BINDER_SOURCE: &str = "binder source is managed by the build";
@@ -222,6 +238,7 @@ pub static CRTSRVPGM: Command = Command {
         ("SRCMBR", BINDER_SOURCE),
     ],
     compiles: false,
+    include_dirs: false,
 };
 
 /// A source language, which decides how a source is compiled into a module.
