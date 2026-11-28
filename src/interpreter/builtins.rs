@@ -10,7 +10,8 @@ use std::io::Write;
 use std::rc::Rc;
 
 use super::error::RuntimeError;
-use super::schema::{ANY, Field, Mismatch, NUM, PathSegment};
+use super::schema::{ANY, Field, Mismatch, NUM, PathSegment, STR};
+use super::target::{self, Build};
 use super::value::{Dict, Type, Value, to_index};
 use crate::ast::{Ident, Spanned};
 use crate::source::Span;
@@ -194,6 +195,7 @@ impl fmt::Display for Arity {
 /// What native functions can reach of the interpreter.
 pub struct Context<'a> {
     pub out: &'a mut dyn Write,
+    pub build: &'a mut Build,
 }
 
 /// The arguments of a call, already checked against the builtin's signature.
@@ -264,8 +266,22 @@ fn unchecked(expected: Type, found: &Value) -> ! {
 }
 
 /// Functions available as global variables.
-pub static FUNCTIONS: &[Builtin] =
-    &[Builtin::new("println", println).rest(Field::optional("values", ANY))];
+pub static FUNCTIONS: &[Builtin] = &[
+    Builtin::new("println", println).rest(Field::optional("values", ANY)),
+    Builtin::new("quoted", quoted).params(&[Field::required("text", STR)]),
+    Builtin::new("mod", target::define_mod)
+        .params(&[Field::required("name", STR), Field::required("source", STR)])
+        .keywords(target::MOD_KEYWORDS),
+    Builtin::new("pgm", target::define_pgm)
+        .params(&[Field::required("name", STR)])
+        .rest(Field::required("sources", target::SOURCES))
+        .keywords(target::PROGRAM_KEYWORDS),
+    Builtin::new("srvpgm", target::define_srvpgm)
+        .params(&[Field::required("name", STR)])
+        .rest(Field::required("sources", target::SOURCES))
+        .keywords(target::PROGRAM_KEYWORDS),
+    Builtin::new("defaults", target::defaults).keywords(target::DEFAULTS_KEYWORDS),
+];
 
 /// Methods available on every value.
 static ANY_METHODS: &[Builtin] = &[Builtin::new("type_name", type_name)];
@@ -310,6 +326,14 @@ fn println(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
         span: args.span,
     })?;
     Ok(Value::Nil)
+}
+
+/// `quoted(s)`: `s` as a CL character string, for options such as TEXT.
+fn quoted(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    match &args.positional[0].node {
+        Value::Str(s) => Ok(Value::Quoted(s.clone())),
+        other => unchecked(Type::Str, other),
+    }
 }
 
 fn type_name(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
@@ -379,7 +403,7 @@ fn dict_entries(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interpreter::schema::{BOOL, STR, Schema};
+    use crate::interpreter::schema::{BOOL, Schema};
 
     #[test]
     fn signatures_are_well_formed() {

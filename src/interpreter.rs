@@ -3,6 +3,7 @@
 pub mod builtins;
 mod error;
 pub mod schema;
+pub mod target;
 mod value;
 
 use std::collections::HashMap;
@@ -10,6 +11,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 pub use error::RuntimeError;
+pub use target::{Build, Target};
 pub use value::{Dict, Method, Type, Value};
 
 use crate::ast::{Arg, Ast, BinaryOp, Block, Expr, ExprKind, Spanned, Stmt, StmtKind, UnaryOp};
@@ -25,6 +27,7 @@ type Result<T, E = RuntimeError> = std::result::Result<T, E>;
 /// defined after them.
 pub struct Interpreter<W> {
     globals: HashMap<String, Value>,
+    build: Build,
     out: W,
 }
 
@@ -34,7 +37,11 @@ impl<W: Write> Interpreter<W> {
             .iter()
             .map(|builtin| (builtin.name.to_owned(), Value::Function(builtin)))
             .collect();
-        Self { globals, out }
+        Self {
+            globals,
+            build: Build::default(),
+            out,
+        }
     }
 
     /// Runs `ast`, stopping at the first error.
@@ -45,6 +52,11 @@ impl<W: Write> Interpreter<W> {
     /// The value of the global variable `name`.
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.globals.get(name)
+    }
+
+    /// What the program has defined so far.
+    pub fn build(&self) -> &Build {
+        &self.build
     }
 
     fn exec(&mut self, stmt: &Stmt) -> Result<()> {
@@ -207,7 +219,10 @@ impl<W: Write> Interpreter<W> {
             }
         }
         let args = builtin.bind(span, receiver, positional, keywords)?;
-        let mut ctx = Context { out: &mut self.out };
+        let mut ctx = Context {
+            out: &mut self.out,
+            build: &mut self.build,
+        };
         (builtin.call)(&mut ctx, args)
     }
 

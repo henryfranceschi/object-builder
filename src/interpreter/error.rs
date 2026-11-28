@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use super::builtins::Arity;
 use super::schema::{Mismatch, MismatchKind};
+use super::target::TargetKind;
 use super::value::Type;
 use crate::ast::BinaryOp;
 use crate::diagnostic::Diagnostic;
@@ -85,6 +86,20 @@ pub enum RuntimeError {
     InvalidAssignTarget {
         span: Span,
     },
+    /// A target defined with the same kind, name and library as an earlier one.
+    DuplicateTarget {
+        kind: TargetKind,
+        name: Rc<str>,
+        lib: Option<Rc<str>>,
+        span: Span,
+        first: Span,
+    },
+    /// A build-wide default set by more than one call to `defaults`.
+    DuplicateDefault {
+        keyword: String,
+        span: Span,
+        first: Span,
+    },
     /// An argument of the right type but an unacceptable value.
     InvalidArgument {
         message: String,
@@ -114,6 +129,8 @@ impl RuntimeError {
             | Self::UnknownKeyword { span, .. }
             | Self::DuplicateKeyword { span, .. }
             | Self::InvalidAssignTarget { span }
+            | Self::DuplicateTarget { span, .. }
+            | Self::DuplicateDefault { span, .. }
             | Self::InvalidArgument { span, .. }
             | Self::Io { span, .. } => *span,
         }
@@ -192,6 +209,15 @@ impl fmt::Display for RuntimeError {
             Self::InvalidAssignTarget { .. } => {
                 f.write_str("can only assign to a variable or an element of one")
             }
+            Self::DuplicateTarget {
+                kind, name, lib, ..
+            } => match lib {
+                Some(lib) => write!(f, "{kind} `{lib}/{name}` is already defined"),
+                None => write!(f, "{kind} `{name}` is already defined"),
+            },
+            Self::DuplicateDefault { keyword, .. } => {
+                write!(f, "the default `{keyword}` is already set")
+            }
             Self::InvalidArgument { message, .. } | Self::Io { message, .. } => {
                 f.write_str(message)
             }
@@ -207,6 +233,12 @@ impl From<RuntimeError> for Diagnostic {
         match err {
             RuntimeError::DuplicateKeyword { first, .. } => {
                 diagnostic.with_label(first, "first given here")
+            }
+            RuntimeError::DuplicateTarget { first, .. } => {
+                diagnostic.with_label(first, "first defined here")
+            }
+            RuntimeError::DuplicateDefault { first, .. } => {
+                diagnostic.with_label(first, "first set here")
             }
             _ => diagnostic,
         }

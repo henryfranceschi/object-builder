@@ -7,26 +7,35 @@ println(b());
 # Directly invoking it
 println(a.type_name());
 
+# Build-wide defaults. Where this call goes doesn't matter, and a target's own
+# options override these parameter by parameter.
+defaults(
+    lib = "pwlib",
+    rpgle = {"dbgview": "*source", "incdir": [quoted("QRPGLEINC")]},
+);
+
 # The main service program, most objects depend on this either directly or
-# transitively.
+# transitively. Each source becomes a module named after the file, compiled
+# with the `rpgle` options given here.
 pw_srv = srvpgm(
     "pw_srv",
     "pw_srv1.rpgle",
     "pw_srv2.rpgle",
     "pw_srv3.rpgle",
-    # We specify flags like this, anything before the first equal sign is the
-    # keyword, anything after is the value.
-    rpg_args = ["alwupd=*yes", "alwlibupd=*yes", "text='main phl service program'"],
-    include_dirs = ["QRPGLEINC"],
-    bind_src = "QSRVSRC/pw_srv.bnd",
+    # CL parameters: plain strings are written as is, quoted() makes a
+    # character string, and arrays are lists.
+    options = {"alwupd": "*yes", "alwlibupd": "*yes", "text": quoted("main phl service program")},
+    rpgle = {"option": ["*srcstmt", "*nodebugio"]},
 );
 
 # Compile management programs.
-srcs = ["pw_wrkcfg.rpgle", "pw_wrkmnu.rpgle"];
+names = ["pw_wrkcfg", "pw_wrkmnu"];
 pgms = [];
-for src in srcs {
-    pgms += [pgm(stem(src), src, rpg_args = ["alwupd=*yes"], bind_to = pw_srv)];
+for name in names {
+    pgms += [pgm(name, name + ".rpgle", options = {"alwupd": "*yes"})];
 }
+println(pw_srv, pgms);
+
 x = 1;
 
 # Array assignment.

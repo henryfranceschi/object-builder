@@ -1,6 +1,7 @@
 //! The object build language: lexing, parsing, diagnostics and interpretation.
 
 pub mod ast;
+pub mod cl;
 pub mod diagnostic;
 pub mod interpreter;
 pub mod lexer;

@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use super::builtins::Builtin;
 use super::error::RuntimeError;
+use super::target::Target;
 use crate::source::Span;
 
 pub type Dict = BTreeMap<Rc<str>, Value>;
@@ -28,6 +29,10 @@ pub enum Value {
     Str(Rc<str>),
     Array(Rc<Vec<Value>>),
     Dict(Rc<Dict>),
+    /// A string to be passed to CL as a quoted character string, made by
+    /// `quoted(s)`.
+    Quoted(Rc<str>),
+    Target(Rc<Target>),
     Function(&'static Builtin),
     Method(Rc<Method>),
 }
@@ -47,6 +52,8 @@ pub enum Type {
     Str,
     Array,
     Dict,
+    Quoted,
+    Target,
     Function,
     Method,
 }
@@ -60,6 +67,8 @@ impl Type {
             Type::Str => "string",
             Type::Array => "array",
             Type::Dict => "dict",
+            Type::Quoted => "quoted",
+            Type::Target => "target",
             Type::Function => "function",
             Type::Method => "method",
         }
@@ -89,6 +98,8 @@ impl Value {
             Value::Str(_) => Type::Str,
             Value::Array(_) => Type::Array,
             Value::Dict(_) => Type::Dict,
+            Value::Quoted(_) => Type::Quoted,
+            Value::Target(_) => Type::Target,
             Value::Function(_) => Type::Function,
             Value::Method(_) => Type::Method,
         }
@@ -101,10 +112,10 @@ impl Value {
             Value::Nil => false,
             Value::Bool(b) => *b,
             Value::Num(n) => *n != 0.0,
-            Value::Str(s) => !s.is_empty(),
+            Value::Str(s) | Value::Quoted(s) => !s.is_empty(),
             Value::Array(items) => !items.is_empty(),
             Value::Dict(entries) => !entries.is_empty(),
-            Value::Function(_) | Value::Method(_) => true,
+            Value::Target(_) | Value::Function(_) | Value::Method(_) => true,
         }
     }
 
@@ -116,7 +127,8 @@ impl Value {
     }
 }
 
-/// Structural equality. Functions and methods are equal only to themselves.
+/// Structural equality. Targets, functions and methods are equal only to
+/// themselves.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -126,6 +138,8 @@ impl PartialEq for Value {
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => a == b,
             (Value::Dict(a), Value::Dict(b)) => a == b,
+            (Value::Quoted(a), Value::Quoted(b)) => a == b,
+            (Value::Target(a), Value::Target(b)) => Rc::ptr_eq(a, b),
             (Value::Function(a), Value::Function(b)) => ptr::eq(*a, *b),
             (Value::Method(a), Value::Method(b)) => {
                 ptr::eq(a.builtin, b.builtin) && a.receiver == b.receiver
@@ -173,6 +187,8 @@ impl fmt::Display for Repr<'_> {
                 }
                 f.write_str("}")
             }
+            Value::Quoted(s) => write!(f, "quoted({s:?})"),
+            Value::Target(target) => write!(f, "<{target}>"),
             Value::Function(builtin) => write!(f, "<function {}>", builtin.name),
             Value::Method(method) => {
                 write!(

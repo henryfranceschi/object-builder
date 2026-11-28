@@ -1,0 +1,354 @@
+//! What the build knows about IBM i CL: the commands it runs, the parameters
+//! it manages itself, and how parameter values are written.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::rc::Rc;
+
+/// CL parameters given by a target, keyed by uppercased parameter name.
+pub type Options = BTreeMap<Rc<str>, ClValue>;
+
+/// A CL parameter value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClValue {
+    /// Written as is, e.g. `*YES` or `V7R4M0`. Checked by [`check_raw`].
+    Raw(Rc<str>),
+    /// A character string, written in apostrophes with any apostrophe doubled.
+    Quoted(Rc<str>),
+    /// A non-empty list, written as its elements separated by spaces. Lists
+    /// within lists are parenthesized.
+    List(Vec<ClValue>),
+}
+
+impl ClValue {
+    /// Whether `value` appears as a raw value, ignoring case.
+    fn contains_raw(&self, value: &str) -> bool {
+        match self {
+            ClValue::Raw(raw) => raw.eq_ignore_ascii_case(value),
+            ClValue::Quoted(_) => false,
+            ClValue::List(items) => items.iter().any(|item| item.contains_raw(value)),
+        }
+    }
+}
+
+/// Writes the value as it goes between the parentheses of `PARAM(...)`.
+impl fmt::Display for ClValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClValue::Raw(raw) => f.write_str(raw),
+            ClValue::Quoted(text) => write!(f, "'{}'", text.replace('\'', "''")),
+            ClValue::List(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    match item {
+                        ClValue::List(_) => write!(f, "({item})")?,
+                        _ => write!(f, "{item}")?,
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Checks that a raw value can't escape its parameter: it must have no
+/// whitespace, which would separate it into several values, and balanced
+/// parentheses and apostrophes, which could otherwise close the parameter and
+/// start another.
+pub fn check_raw(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() {
+        return Err("is empty");
+    }
+    if raw.chars().any(char::is_whitespace) {
+        return Err("contains whitespace; use quoted(...) for text, or an array for a list");
+    }
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for c in raw.chars() {
+        match c {
+            // A doubled apostrophe within a string toggles twice, as it should.
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth = depth.checked_sub(1).ok_or("has an unmatched `)`")?,
+            _ => {}
+        }
+    }
+    if quoted {
+        Err("has an unterminated `'`; use quoted(...) for text")
+    } else if depth > 0 {
+        Err("has an unmatched `(`")
+    } else {
+        Ok(())
+    }
+}
+
+/// Uppercases an object or library name, checking that it is a valid
+/// (unquoted) system name.
+pub fn object_name(name: &str) -> Result<Rc<str>, &'static str> {
+    let name = name.to_ascii_uppercase();
+    let mut chars = name.chars();
+    match chars.next() {
+        None => return Err("it is empty"),
+        Some(c) if !(c.is_ascii_uppercase() || "$#@".contains(c)) => {
+            return Err("it must start with a letter, `$`, `#` or `@`");
+        }
+        Some(_) => {}
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || "$#@_".contains(c)) {
+        return Err("it may only contain letters, digits, `$`, `#`, `@` and `_`");
+    }
+    // Only ASCII is left, so bytes are characters.
+    if name.len() > 10 {
+        return Err("it is longer than 10 characters");
+    }
+    Ok(name.into())
+}
+
+/// Uppercases a parameter name, checking that it looks like one.
+pub fn param_name(name: &str) -> Result<Rc<str>, &'static str> {
+    let name = name.to_ascii_uppercase();
+    if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return Err("it must start with a letter");
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("it may only contain letters and digits");
+    }
+    if name.len() > 10 {
+        return Err("it is longer than 10 characters");
+    }
+    Ok(name.into())
+}
+
+/// A CL command the build runs.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Command {
+    pub name: &'static str,
+    /// Parameters the build sets itself, with the reason, so options can't
+    /// set them.
+    reserved: &'static [(&'static str, &'static str)],
+    /// Whether the command compiles source, in which case the build adds
+    /// `*EVENTF` to its OPTION parameter and reads the events file.
+    pub compiles: bool,
+}
+
+impl Command {
+    /// Why `param` (uppercased) can't be set in options, if it can't.
+    pub fn reserved(&self, param: &str) -> Option<&'static str> {
+        self.reserved
+            .iter()
+            .find(|(name, _)| *name == param)
+            .map(|(_, reason)| *reason)
+    }
+
+    /// Checks a value of the parameter `param` (uppercased) that the build
+    /// adds to.
+    pub fn check(&self, param: &str, value: &ClValue) -> Result<(), &'static str> {
+        if self.compiles && param == "OPTION" && value.contains_raw("*NOEVENTF") {
+            return Err(
+                "*NOEVENTF is not allowed, because the build reads the *EVENTF \
+                        output to find included files",
+            );
+        }
+        Ok(())
+    }
+}
+
+const MODULE_NAME: &str = "the module's name and library come from the target";
+const SOURCE: &str = "the source comes from the target";
+const STREAM_FILES: &str = "sources must be IFS stream files, given as the target's source";
+
+const MODULE_RESERVED: &[(&str, &str)] = &[
+    ("MODULE", MODULE_NAME),
+    ("SRCSTMF", SOURCE),
+    ("SRCFILE", STREAM_FILES),
+    ("SRCMBR", STREAM_FILES),
+];
+
+const fn compiler(name: &'static str) -> Command {
+    Command {
+        name,
+        reserved: MODULE_RESERVED,
+        compiles: true,
+    }
+}
+
+pub static CRTRPGMOD: Command = compiler("CRTRPGMOD");
+pub static CRTCLMOD: Command = compiler("CRTCLMOD");
+pub static CRTCMOD: Command = compiler("CRTCMOD");
+pub static CRTCPPMOD: Command = compiler("CRTCPPMOD");
+pub static CRTCBLMOD: Command = compiler("CRTCBLMOD");
+
+pub static CRTSQLRPGI: Command = Command {
+    name: "CRTSQLRPGI",
+    reserved: &[
+        ("OBJ", MODULE_NAME),
+        ("OBJTYPE", "SQL sources are always compiled to modules"),
+        ("SRCSTMF", SOURCE),
+        ("SRCFILE", STREAM_FILES),
+        ("SRCMBR", STREAM_FILES),
+    ],
+    compiles: true,
+};
+
+const MODULES: &str = "the modules come from the program's sources";
+const BINDING: &str = "binding to service programs is managed by the build";
+
+pub static CRTPGM: Command = Command {
+    name: "CRTPGM",
+    reserved: &[
+        ("PGM", "the program's name and library come from the target"),
+        ("MODULE", MODULES),
+        ("BNDSRVPGM", BINDING),
+    ],
+    compiles: false,
+};
+
+const BINDER_SOURCE: &str = "binder source is managed by the build";
+
+pub static CRTSRVPGM: Command = Command {
+    name: "CRTSRVPGM",
+    reserved: &[
+        (
+            "SRVPGM",
+            "the service program's name and library come from the target",
+        ),
+        ("MODULE", MODULES),
+        ("BNDSRVPGM", BINDING),
+        ("SRCSTMF", BINDER_SOURCE),
+        ("SRCFILE", BINDER_SOURCE),
+        ("SRCMBR", BINDER_SOURCE),
+    ],
+    compiles: false,
+};
+
+/// A source language, which decides how a source is compiled into a module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Language {
+    Rpgle,
+    Sqlrpgle,
+    Clle,
+    C,
+    Cpp,
+    Cblle,
+}
+
+impl Language {
+    pub const ALL: [Language; 6] = [
+        Language::Rpgle,
+        Language::Sqlrpgle,
+        Language::Clle,
+        Language::C,
+        Language::Cpp,
+        Language::Cblle,
+    ];
+
+    /// The language's name, which is also its source files' extension and
+    /// the keyword argument giving options for it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Language::Rpgle => "rpgle",
+            Language::Sqlrpgle => "sqlrpgle",
+            Language::Clle => "clle",
+            Language::C => "c",
+            Language::Cpp => "cpp",
+            Language::Cblle => "cblle",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.name() == name)
+    }
+
+    /// The language of a source file, from its extension, ignoring case.
+    pub fn from_path(path: &str) -> Option<Self> {
+        let extension = Path::new(path).extension()?.to_str()?;
+        Self::ALL
+            .into_iter()
+            .find(|l| l.name().eq_ignore_ascii_case(extension))
+    }
+
+    /// The command that compiles the language into a module.
+    pub fn command(self) -> &'static Command {
+        match self {
+            Language::Rpgle => &CRTRPGMOD,
+            Language::Sqlrpgle => &CRTSQLRPGI,
+            Language::Clle => &CRTCLMOD,
+            Language::C => &CRTCMOD,
+            Language::Cpp => &CRTCPPMOD,
+            Language::Cblle => &CRTCBLMOD,
+        }
+    }
+}
+
+impl fmt::Display for Language {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(s: &str) -> ClValue {
+        ClValue::Raw(s.into())
+    }
+
+    #[test]
+    fn raw_values() {
+        for ok in ["*YES", "V7R4M0", "*LIBL/X", "A(B)", "'it''s'", "'(x'"] {
+            assert_eq!(check_raw(ok), Ok(()), "{ok}");
+        }
+        assert!(check_raw("").is_err());
+        assert!(check_raw("a b").unwrap_err().contains("whitespace"));
+        assert!(check_raw("*YES)TEXT(x").unwrap_err().contains("`)`"));
+        assert!(check_raw("(a").unwrap_err().contains("`(`"));
+        assert!(check_raw("'abc").unwrap_err().contains("`'`"));
+    }
+
+    #[test]
+    fn display() {
+        assert_eq!(ClValue::Quoted("it's".into()).to_string(), "'it''s'");
+        let list = ClValue::List(vec![
+            raw("*SRCSTMT"),
+            ClValue::List(vec![raw("A"), ClValue::Quoted("b c".into())]),
+        ]);
+        assert_eq!(list.to_string(), "*SRCSTMT (A 'b c')");
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(object_name("pw_srv").as_deref(), Ok("PW_SRV"));
+        assert_eq!(object_name("$x#@1").as_deref(), Ok("$X#@1"));
+        assert!(object_name("").is_err());
+        assert!(object_name("1abc").is_err());
+        assert!(object_name("a-b").is_err());
+        assert!(object_name("élan").is_err());
+        assert!(object_name("abcdefghijk").is_err());
+        assert_eq!(param_name("dbgView").as_deref(), Ok("DBGVIEW"));
+        assert!(param_name("dbg_view").is_err());
+    }
+
+    #[test]
+    fn languages() {
+        assert_eq!(Language::from_path("src/a.RPGLE"), Some(Language::Rpgle));
+        assert_eq!(Language::from_path("a.sqlrpgle"), Some(Language::Sqlrpgle));
+        assert_eq!(Language::from_path("a.txt"), None);
+        assert_eq!(Language::from_path("rpgle"), None);
+        assert_eq!(Language::from_name("cpp"), Some(Language::Cpp));
+    }
+
+    #[test]
+    fn managed_parameters() {
+        assert_eq!(CRTRPGMOD.reserved("MODULE"), Some(MODULE_NAME));
+        assert_eq!(CRTRPGMOD.reserved("DBGVIEW"), None);
+        let option = ClValue::List(vec![raw("*SRCSTMT"), raw("*noEventF")]);
+        assert!(CRTRPGMOD.check("OPTION", &option).is_err());
+        assert!(CRTRPGMOD.check("OPTION", &raw("*EVENTF")).is_ok());
+        // CRTPGM's OPTION has no events file.
+        assert!(CRTPGM.check("OPTION", &option).is_ok());
+    }
+}

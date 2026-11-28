@@ -7,6 +7,7 @@
 use std::fmt;
 use std::rc::Rc;
 
+use super::target::TargetKind;
 use super::value::{Type, Value};
 
 /// The shape a value must have.
@@ -20,8 +21,15 @@ pub enum Schema {
     /// A dict with exactly these fields: required fields must be present, and
     /// keys not listed are rejected.
     Dict(&'static [Field]),
+    /// A dict with any keys, whose values all match the schema.
+    Map(&'static Schema),
+    /// A target of the given kind.
+    Target(TargetKind),
     /// A value matching any of the schemas.
     Union(&'static [Schema]),
+    /// A schema described by a name in messages, for schemas too long to
+    /// spell out.
+    Named(&'static str, &'static Schema),
 }
 
 /// A named slot with a schema: a parameter, a keyword argument or a field
@@ -57,6 +65,7 @@ pub const NUM: Schema = Schema::Type(Type::Num);
 pub const STR: Schema = Schema::Type(Type::Str);
 pub const ARRAY: Schema = Schema::Type(Type::Array);
 pub const DICT: Schema = Schema::Type(Type::Dict);
+pub const QUOTED: Schema = Schema::Type(Type::Quoted);
 
 /// Why a value doesn't match a schema, and where within the value.
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +146,20 @@ impl Schema {
                 }
                 Ok(())
             }
+            (Schema::Map(element), Value::Dict(entries)) => {
+                entries.iter().try_for_each(|(key, entry)| {
+                    element
+                        .check(entry)
+                        .map_err(|m| m.within(PathSegment::Key(key.clone())))
+                })
+            }
+            (Schema::Target(kind), Value::Target(target)) if target.kind() == *kind => Ok(()),
+            (Schema::Named(_, schema), _) => schema.check(value).map_err(|m| match m.kind {
+                // Describe the whole value by the name, rather than spelling
+                // out the schema.
+                MismatchKind::Type { .. } if m.path.is_empty() => mismatch(),
+                _ => m,
+            }),
             (Schema::Union(options), _) => {
                 if options.iter().any(|option| option.check(value).is_ok()) {
                     return Ok(());
@@ -159,8 +182,10 @@ impl Schema {
             Schema::Any => true,
             Schema::Type(t) => *t == ty,
             Schema::Array(_) => ty == Type::Array,
-            Schema::Dict(_) => ty == Type::Dict,
+            Schema::Dict(_) | Schema::Map(_) => ty == Type::Dict,
+            Schema::Target(_) => ty == Type::Target,
             Schema::Union(options) => options.iter().any(|o| o.accepts_type(ty)),
+            Schema::Named(_, schema) => schema.accepts_type(ty),
         }
     }
 }
@@ -184,6 +209,10 @@ impl fmt::Display for Schema {
                 }
                 f.write_str("}")
             }
+            Schema::Map(element @ Schema::Union(_)) => write!(f, "dict of ({element})"),
+            Schema::Map(element) => write!(f, "dict of {element}"),
+            Schema::Target(kind) => write!(f, "{kind} target"),
+            Schema::Named(name, _) => f.write_str(name),
             Schema::Union(options) => {
                 for (i, option) in options.iter().enumerate() {
                     if i > 0 {
