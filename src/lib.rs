@@ -3,11 +3,14 @@
 pub mod ast;
 pub mod cl;
 pub mod diagnostic;
+pub mod evfevent;
 pub mod interpreter;
 pub mod lexer;
 pub mod lower;
+pub mod ninja;
 pub mod parser;
 pub mod source;
+pub mod step;
 pub mod token;
 
 pub use diagnostic::Diagnostic;

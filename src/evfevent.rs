@@ -1,0 +1,193 @@
+//! Reading the events files (EVFEVENT) that compilers write when given
+//! `OPTION(*EVENTF)`, for the files a compile read.
+//!
+//! An events file is a series of records, one per line, each starting with
+//! its type. The build only needs `FILEID` records, which name each source
+//! file the compiler opened: the main source, then each included file.
+//!
+//! ```text
+//! FILEID     0      001 000000 024 /home/me/proj/main.rpgle 20261128093000 0
+//! ```
+//!
+//! The fields are: the record type, the revision, the source ID, the line
+//! of the including file the include is on, the length of the file name,
+//! the file name, its timestamp, and whether it's a temporary file (`1`),
+//! such as the source the SQL precompiler generates. The length allows file
+//! names with spaces.
+
+use std::fmt;
+
+/// A malformed record, with its line number (from 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub line: usize,
+    pub message: &'static str,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "events file line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// The files a compile read, as IFS paths, in the order the compiler opened
+/// them, each once. Temporary files are left out.
+///
+/// Members of source physical files, which the compiler names
+/// `LIB/FILE(MBR)`, are given as their `/QSYS.LIB/...` path, so they can be
+/// checked like stream files.
+pub fn files(events: &str) -> Result<Vec<String>, ParseError> {
+    let mut files: Vec<String> = Vec::new();
+    for (i, record) in events.lines().enumerate() {
+        let error = |message| ParseError {
+            line: i + 1,
+            message,
+        };
+        let Some(rest) = record.strip_prefix("FILEID") else {
+            continue;
+        };
+        let (name, temporary) = file_id(rest).ok_or_else(|| error("malformed FILEID record"))?;
+        if temporary {
+            continue;
+        }
+        let path = member_path(name).unwrap_or_else(|| name.to_owned());
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+/// The file name and temporary flag of a `FILEID` record, after its type.
+fn file_id(fields: &str) -> Option<(&str, bool)> {
+    // The revision, source ID, line and name length.
+    let mut rest = fields;
+    let mut length = "";
+    for _ in 0..4 {
+        rest = rest.trim_start();
+        let end = rest.find(' ')?;
+        length = &rest[..end];
+        rest = &rest[end..];
+    }
+    let length: usize = length.parse().ok()?;
+    let rest = rest.strip_prefix(' ')?;
+    // The length counts characters, which in a UTF-8 copy may be wider.
+    let end = rest
+        .char_indices()
+        .nth(length)
+        .map_or(rest.len(), |(i, _)| i);
+    if rest[..end].chars().count() != length {
+        return None;
+    }
+    let (name, after) = rest.split_at(end);
+    let mut after = after.split_whitespace();
+    let _timestamp = after.next()?;
+    let temporary = after.next()? == "1";
+    Some((name, temporary))
+}
+
+/// `/QSYS.LIB/LIB.LIB/FILE.FILE/MBR.MBR` for a name of the form
+/// `LIB/FILE(MBR)`.
+fn member_path(name: &str) -> Option<String> {
+    let (lib, rest) = name.split_once('/')?;
+    let (file, member) = rest.strip_suffix(')')?.split_once('(')?;
+    let is_name = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "$#@_".contains(c))
+    };
+    (is_name(lib) && is_name(file) && is_name(member))
+        .then(|| format!("/QSYS.LIB/{lib}.LIB/{file}.FILE/{member}.MBR"))
+}
+
+/// Writes a Makefile-style dependency file saying `target` depends on
+/// `files`, as ninja reads with `deps = gcc`.
+pub fn depfile(target: &str, files: &[String]) -> String {
+    let mut out = escape(target);
+    out.push(':');
+    for file in files {
+        out.push_str(" \\\n  ");
+        out.push_str(&escape(file));
+    }
+    out.push('\n');
+    out
+}
+
+/// Escapes a path for a depfile, the way ninja's depfile parser reads it.
+fn escape(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            ' ' | '#' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '$' => out.push_str("$$"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EVENTS: &str = "\
+TIMESTAMP  0 20261128093000
+PROCESSOR  0 000 1
+FILEID     0      001 000000 024 /home/me/proj/main.rpgle 20261128093000 0
+FILEID     0      002 000012 034 /home/me/proj/inc/my file.rpgleinc 20261127100000 0
+FILEEND    0      002 000040
+FILEID     0      003 000013 021 PWLIB/QRPGLESRC(COPY) 20200101000000 0
+FILEEND    0      003 000005
+FILEID     0      004 000014 034 /home/me/proj/inc/my file.rpgleinc 20261127100000 0
+FILEEND    0      004 000040
+ERROR      0 001 1 000020 000001 000020 000005 RNF7031 S 30 049 The name or indicator is not referenced.
+FILEEND    0      001 000120
+PROCESSOR  0 000 1
+FILEID     0      001 000000 025 QTEMP/QSQLTEMP1(MAIN_RPG) 20261128093001 1
+FILEEND    0      001 000300
+";
+
+    #[test]
+    fn files_read() {
+        assert_eq!(
+            files(EVENTS).unwrap(),
+            [
+                "/home/me/proj/main.rpgle",
+                "/home/me/proj/inc/my file.rpgleinc",
+                "/QSYS.LIB/PWLIB.LIB/QRPGLESRC.FILE/COPY.MBR",
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed() {
+        assert_eq!(
+            files("PROCESSOR 0 000 1\nFILEID     0      001 000000 099 /short 2026 0\n"),
+            Err(ParseError {
+                line: 2,
+                message: "malformed FILEID record"
+            })
+        );
+        assert!(files("FILEID 0 001\n").is_err());
+    }
+
+    #[test]
+    fn depfile_escapes() {
+        assert_eq!(
+            depfile(
+                "/QSYS.LIB/L.LIB/A$1.MODULE",
+                &[
+                    "/src/my file.rpgle".into(),
+                    "/QSYS.LIB/L.LIB/Q.FILE/#X.MBR".into()
+                ]
+            ),
+            "/QSYS.LIB/L.LIB/A$$1.MODULE: \\\n  /src/my\\ file.rpgle \\\n  \
+             /QSYS.LIB/L.LIB/Q.FILE/\\#X.MBR\n"
+        );
+    }
+}
