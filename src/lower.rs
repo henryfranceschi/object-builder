@@ -1,10 +1,11 @@
-//! Lowering: turns the targets a build file defines into a build graph that
-//! backends can run without knowing the build language.
+//! Lowering: turns the targets the build files define into a build graph
+//! that backends can run without knowing the build language.
 //!
-//! This is where build-wide defaults are applied: every target gets a
-//! library, and its options are the defaults for its command overridden
-//! parameter by parameter by its own. Each target becomes one step, which
-//! runs one complete CL command.
+//! This is where defaults are applied: every target gets a library, and its
+//! options are the defaults for its command overridden parameter by
+//! parameter by its own. The defaults of a build file included with `subdir`
+//! override its includer's in the same way. Each target becomes one step,
+//! which runs one complete CL command.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -13,8 +14,8 @@ use std::rc::Rc;
 
 use crate::cl::{self, ClValue, Command, Language, Options};
 use crate::diagnostic::Diagnostic;
-use crate::interpreter::Build;
 use crate::interpreter::target::{Definition, Target, TargetKind};
+use crate::interpreter::{Build, ScopeId};
 use crate::source::Span;
 
 /// What a build creates, and how: steps in an order where each comes after
@@ -22,6 +23,19 @@ use crate::source::Span;
 #[derive(Debug)]
 pub struct Graph {
     pub steps: Vec<Step>,
+    /// A group for each directory included with `subdir`, in the order they
+    /// were included.
+    pub groups: Vec<Group>,
+}
+
+/// The steps for the targets defined in a directory's build file, and in
+/// the build files it includes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Group {
+    /// The directory, relative to the root build file's.
+    pub dir: PathBuf,
+    /// Indices into [`Graph::steps`], in order.
+    pub steps: Vec<usize>,
 }
 
 /// Creating one object by running one CL command.
@@ -145,7 +159,9 @@ impl fmt::Display for Invocation {
     }
 }
 
-/// Lowers `build`, resolving relative source paths against `source_dir`.
+/// Lowers `build`, resolving relative paths against the directory of the
+/// build file they were given in, which for the root build file is
+/// `source_dir`.
 ///
 /// Reports every problem found rather than stopping at the first.
 pub fn lower(build: &Build, source_dir: &Path) -> Result<Graph, Vec<Diagnostic>> {
@@ -153,6 +169,7 @@ pub fn lower(build: &Build, source_dir: &Path) -> Result<Graph, Vec<Diagnostic>>
         build,
         source_dir,
         steps: Vec::new(),
+        scopes: Vec::new(),
         indices: HashMap::new(),
         defined: HashMap::new(),
         errors: Vec::new(),
@@ -160,19 +177,36 @@ pub fn lower(build: &Build, source_dir: &Path) -> Result<Graph, Vec<Diagnostic>>
     for target in build.targets() {
         lowering.target(target);
     }
-    if lowering.errors.is_empty() {
-        Ok(Graph {
-            steps: lowering.steps,
-        })
-    } else {
-        Err(lowering.errors)
+    if !lowering.errors.is_empty() {
+        return Err(lowering.errors);
     }
+
+    let mut groups: Vec<Group> = build
+        .scopes()
+        .map(|(_, scope)| Group {
+            dir: scope.dir.clone(),
+            steps: Vec::new(),
+        })
+        .collect();
+    for (index, &scope) in lowering.scopes.iter().enumerate() {
+        for (id, _) in build.scope_chain(scope) {
+            groups[id.index()].steps.push(index);
+        }
+    }
+    // The root's group would be every step.
+    groups.remove(ScopeId::ROOT.index());
+    Ok(Graph {
+        steps: lowering.steps,
+        groups,
+    })
 }
 
 struct Lowering<'a> {
     build: &'a Build,
     source_dir: &'a Path,
     steps: Vec<Step>,
+    /// The scope of the target of each step.
+    scopes: Vec<ScopeId>,
     /// The step of each target lowered so far, by address.
     indices: HashMap<*const Target, usize>,
     /// The definition of each object, to reject duplicates that only show
@@ -181,7 +215,7 @@ struct Lowering<'a> {
     errors: Vec<Diagnostic>,
 }
 
-impl Lowering<'_> {
+impl<'a> Lowering<'a> {
     fn target(&mut self, target: &Rc<Target>) {
         let Some(object) = self.object(target) else {
             return;
@@ -204,7 +238,7 @@ impl Lowering<'_> {
         let step = match &target.definition {
             Definition::Mod(module) => {
                 let command = module.language.command();
-                let source = self.source_dir.join(&*module.source);
+                let source = self.dir(target.scope).join(&*module.source);
                 let mut params = match module.language {
                     Language::Sqlrpgle => vec![
                         param("OBJ", object.qualified()),
@@ -214,12 +248,12 @@ impl Lowering<'_> {
                 };
                 params.push(param("SRCSTMF", self.path(&source)));
                 if command.include_dirs {
-                    let dirs = self.include_dirs(&module.include_dirs);
+                    let dirs = self.include_dirs(target.scope, &module.include_dirs);
                     if !dirs.is_empty() {
                         params.push(param("INCDIR", ClValue::List(dirs)));
                     }
                 }
-                params.extend(self.options(command, &module.options));
+                params.extend(self.options(target.scope, command, &module.options));
                 Step {
                     events: Some(Member {
                         lib: object.lib.clone(),
@@ -266,7 +300,7 @@ impl Lowering<'_> {
                     let srvpgms = srvpgms.into_iter().map(|s| ClValue::List(vec![s]));
                     params.push(param("BNDSRVPGM", ClValue::List(srvpgms.collect())));
                 }
-                let mut options = self.options(command, &program.options);
+                let mut options = self.options(target.scope, command, &program.options);
                 // Without binder source, which isn't supported yet, a service
                 // program can only export everything.
                 if command == &cl::CRTSRVPGM && !options.iter().any(|(p, _)| &**p == "EXPORT") {
@@ -285,14 +319,22 @@ impl Lowering<'_> {
         };
         self.indices.insert(Rc::as_ptr(target), self.steps.len());
         self.steps.push(step);
+        self.scopes.push(target.scope);
+    }
+
+    /// The directory of the build file of `scope`.
+    fn dir(&self, scope: ScopeId) -> PathBuf {
+        self.source_dir.join(&self.build.scope(scope).dir)
     }
 
     /// The object `target` creates, in its own library or the default one.
     fn object(&mut self, target: &Target) -> Option<Object> {
-        let lib = target
-            .lib
-            .clone()
-            .or_else(|| self.build.defaults().lib.as_ref().map(|l| l.node.clone()));
+        let lib = target.lib.clone().or_else(|| {
+            self.build
+                .scope_chain(target.scope)
+                .find_map(|(_, scope)| scope.defaults.lib.as_ref())
+                .map(|lib| lib.node.clone())
+        });
         let Some(lib) = lib else {
             self.errors.push(Diagnostic::error(
                 target.span,
@@ -317,32 +359,46 @@ impl Lowering<'_> {
         ClValue::Quoted(path.to_string_lossy().into())
     }
 
-    /// A module's include directories followed by the build-wide ones,
-    /// resolved against the source directory, each once, in search order.
-    fn include_dirs(&self, own: &[Rc<str>]) -> Vec<ClValue> {
-        let defaults = self.build.defaults().include_dirs.as_ref();
+    /// A module's include directories followed by the default ones of each
+    /// build file from its own outwards, each resolved against the directory
+    /// of the build file that gave it, and each once, in search order.
+    fn include_dirs(&self, scope: ScopeId, own: &[Rc<str>]) -> Vec<ClValue> {
+        let defaults = self.build.scope_chain(scope).filter_map(|(id, scope)| {
+            let dirs = scope.defaults.include_dirs.as_ref()?;
+            Some((id, &dirs.node[..]))
+        });
         let mut dirs: Vec<PathBuf> = Vec::new();
-        for dir in own.iter().chain(defaults.into_iter().flat_map(|d| &d.node)) {
-            let dir = self.source_dir.join(&**dir);
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
+        for (id, given) in std::iter::once((scope, own)).chain(defaults) {
+            let base = self.dir(id);
+            for dir in given {
+                let dir = base.join(&**dir);
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
             }
         }
         dirs.iter().map(|dir| self.path(dir)).collect()
     }
 
-    /// The parameters for `command` from the defaults and a target's
-    /// `options`, which override the defaults, plus `*EVENTF` if the command
-    /// compiles.
-    fn options(&self, command: &Command, options: &Options) -> Vec<(Rc<str>, ClValue)> {
-        let mut merged = self
-            .build
-            .defaults()
-            .options
-            .get(command.name)
-            .map(|defaults| defaults.node.clone())
-            .unwrap_or_default();
-        merged.extend(options.iter().map(|(k, v)| (k.clone(), v.clone())));
+    /// The parameters for `command` from the defaults of each build file
+    /// from the root inwards, then a target's `options`, each overriding the
+    /// ones before, plus `*EVENTF` if the command compiles.
+    fn options(
+        &self,
+        scope: ScopeId,
+        command: &Command,
+        options: &Options,
+    ) -> Vec<(Rc<str>, ClValue)> {
+        let chain: Vec<_> = self.build.scope_chain(scope).collect();
+        let defaults = chain
+            .iter()
+            .rev()
+            .filter_map(|(_, scope)| scope.defaults.options.get(command.name))
+            .map(|defaults| &defaults.node);
+        let mut merged = Options::new();
+        for options in defaults.chain([options]) {
+            merged.extend(options.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
         if command.compiles {
             let option = merged.remove("OPTION");
             merged.insert("OPTION".into(), with_eventf(option));
@@ -491,6 +547,68 @@ mod tests {
         );
         assert_eq!(graph.steps[3].inputs, [2, 1]);
         assert_eq!(graph.steps[5].inputs, [4, 3, 1]);
+    }
+
+    #[test]
+    fn subdir_defaults() {
+        let files: HashMap<&str, &str> = HashMap::from([
+            (
+                "/home/me/proj/pw/ob.build",
+                r#"defaults(lib = "pwlib", include_dirs = ["inc"], rpgle = {"dbgview": "*all"});
+                   mod("a", "src/a.rpgle");
+                   mod("b", "b.rpgle", lib = "x", include_dirs = ["own"],
+                       options = {"tgtrls": "V7R5M0"});
+                   subdir("sub");"#,
+            ),
+            ("/home/me/proj/pw/sub/ob.build", r#"mod("c", "c.rpgle");"#),
+        ]);
+        let parsed = parse(
+            r#"subdir("pw");
+               # Set after the subdir call, which doesn't matter.
+               defaults(lib = "root", include_dirs = ["inc"],
+                        rpgle = {"tgtrls": "V7R4M0", "dbgview": "*source"});
+               mod("r", "r.rpgle");"#,
+        );
+        let mut interpreter = Interpreter::new(std::io::sink())
+            .root("/home/me/proj")
+            .read_with(move |path| {
+                let text = files
+                    .get(path.to_str().unwrap())
+                    .ok_or(std::io::ErrorKind::NotFound);
+                Ok(text?.to_string())
+            });
+        interpreter.run(&parsed.ast).unwrap();
+        let graph = lower(interpreter.build(), Path::new("/home/me/proj")).unwrap();
+        let commands: Vec<_> = graph.steps.iter().map(|s| s.command.to_string()).collect();
+        assert_eq!(
+            commands,
+            [
+                "CRTRPGMOD MODULE(PWLIB/A) SRCSTMF('/home/me/proj/pw/src/a.rpgle') \
+                 INCDIR('/home/me/proj/pw/inc' '/home/me/proj/inc') \
+                 DBGVIEW(*all) OPTION(*EVENTF) TGTRLS(V7R4M0)",
+                "CRTRPGMOD MODULE(X/B) SRCSTMF('/home/me/proj/pw/b.rpgle') \
+                 INCDIR('/home/me/proj/pw/own' '/home/me/proj/pw/inc' '/home/me/proj/inc') \
+                 DBGVIEW(*all) OPTION(*EVENTF) TGTRLS(V7R5M0)",
+                "CRTRPGMOD MODULE(PWLIB/C) SRCSTMF('/home/me/proj/pw/sub/c.rpgle') \
+                 INCDIR('/home/me/proj/pw/inc' '/home/me/proj/inc') \
+                 DBGVIEW(*all) OPTION(*EVENTF) TGTRLS(V7R4M0)",
+                "CRTRPGMOD MODULE(ROOT/R) SRCSTMF('/home/me/proj/r.rpgle') \
+                 INCDIR('/home/me/proj/inc') DBGVIEW(*source) OPTION(*EVENTF) TGTRLS(V7R4M0)",
+            ]
+        );
+        assert_eq!(
+            graph.groups,
+            [
+                Group {
+                    dir: "pw".into(),
+                    steps: vec![0, 1, 2]
+                },
+                Group {
+                    dir: "pw/sub".into(),
+                    steps: vec![2]
+                },
+            ]
+        );
     }
 
     #[test]

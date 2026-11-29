@@ -1,7 +1,7 @@
 use std::fmt;
 
 use crate::diagnostic::Diagnostic;
-use crate::source::Span;
+use crate::source::{FileId, Span};
 use crate::token::{Token, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,12 +77,18 @@ pub(crate) fn unescape(raw: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Lexer<'src> {
     src: &'src str,
+    /// The file `src` is the text of, which spans refer to.
+    file: FileId,
     pos: usize,
 }
 
 impl<'src> Lexer<'src> {
-    pub fn new(src: &'src str) -> Self {
-        Self { src, pos: 0 }
+    pub fn new(src: &'src str, file: FileId) -> Self {
+        Self { src, file, pos: 0 }
+    }
+
+    fn span(&self, start: usize, end: usize) -> Span {
+        Span::new(self.file, start, end)
     }
 
     pub fn next_token(&mut self) -> Result<Token, LexError> {
@@ -91,7 +97,7 @@ impl<'src> Lexer<'src> {
         self.skip_trivia();
         let start = self.pos;
         let Some(c) = self.bump() else {
-            return Ok(Token::new(Eof, Span::new(start, start)));
+            return Ok(Token::new(Eof, self.span(start, start)));
         };
 
         let kind = match c {
@@ -125,12 +131,12 @@ impl<'src> Lexer<'src> {
             c => {
                 return Err(LexError {
                     kind: LexErrorKind::UnexpectedChar(c),
-                    span: Span::new(start, self.pos),
+                    span: self.span(start, self.pos),
                 });
             }
         };
 
-        Ok(Token::new(kind, Span::new(start, self.pos)))
+        Ok(Token::new(kind, self.span(start, self.pos)))
     }
 
     /// Lexes a string literal, checking its escape sequences are valid. On an
@@ -148,7 +154,7 @@ impl<'src> Lexer<'src> {
                     {
                         unknown_escape.get_or_insert(LexError {
                             kind: LexErrorKind::UnknownEscape(c),
-                            span: Span::new(escape_start, self.pos),
+                            span: self.span(escape_start, self.pos),
                         });
                     }
                 }
@@ -156,7 +162,7 @@ impl<'src> Lexer<'src> {
                 None => {
                     return Err(LexError {
                         kind: LexErrorKind::UnterminatedString,
-                        span: Span::new(start, self.pos),
+                        span: self.span(start, self.pos),
                     });
                 }
             }
@@ -224,7 +230,7 @@ mod tests {
 
     /// Lexes `src` to the end, returning each token's kind, or the error.
     fn lex(src: &str) -> Vec<Result<TokenKind, LexErrorKind>> {
-        let mut lexer = Lexer::new(src);
+        let mut lexer = Lexer::new(src, FileId::default());
         let mut out = Vec::new();
         loop {
             match lexer.next_token() {
@@ -270,7 +276,7 @@ mod tests {
     #[test]
     fn numbers() {
         let spans = |src| {
-            let mut lexer = Lexer::new(src);
+            let mut lexer = Lexer::new(src, FileId::default());
             let mut spans = Vec::new();
             loop {
                 let token = lexer.next_token().unwrap();
@@ -300,15 +306,15 @@ mod tests {
 
     #[test]
     fn spans() {
-        let mut lexer = Lexer::new("  foo <= \"x\"");
+        let mut lexer = Lexer::new("  foo <= \"x\"", FileId::default());
         let spans: Vec<_> = (0..4).map(|_| lexer.next_token().unwrap().span).collect();
         assert_eq!(
             spans,
             [
-                Span::new(2, 5),
-                Span::new(6, 8),
-                Span::new(9, 12),
-                Span::new(12, 12)
+                Span::new(FileId::default(), 2, 5),
+                Span::new(FileId::default(), 6, 8),
+                Span::new(FileId::default(), 9, 12),
+                Span::new(FileId::default(), 12, 12)
             ]
         );
     }
@@ -328,7 +334,7 @@ mod tests {
         );
 
         // Non-ASCII characters produce a single error spanning the whole character.
-        let err = Lexer::new("é").next_token().unwrap_err();
-        assert_eq!(err.span, Span::new(0, 2));
+        let err = Lexer::new("é", FileId::default()).next_token().unwrap_err();
+        assert_eq!(err.span, Span::new(FileId::default(), 0, 2));
     }
 }

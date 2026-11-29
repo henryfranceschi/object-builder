@@ -7,46 +7,94 @@ pub mod target;
 mod value;
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{self, Write};
+use std::mem;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 pub use error::RuntimeError;
-pub use target::{Build, Target};
+pub use target::{Build, Scope, ScopeId, Target};
 pub use value::{Dict, Method, Type, Value};
 
 use crate::ast::{Arg, Ast, BinaryOp, Block, Expr, ExprKind, Spanned, Stmt, StmtKind, UnaryOp};
-use crate::source::Span;
-use builtins::Context;
+use crate::parser::parse_file;
+use crate::source::{Source, Sources, Span};
+use builtins::{Args, Call, Context, Intrinsic};
 use value::to_index;
 
 type Result<T, E = RuntimeError> = std::result::Result<T, E>;
 
-/// Runs programs, writing their output to `out`.
+/// The name of the build file in each directory included with `subdir`.
+pub const BUILD_FILE: &str = "ob.build";
+
+/// Reads a build file.
+pub type ReadFile = Box<dyn Fn(&Path) -> io::Result<String>>;
+
+/// Runs build files, writing their output to `out`.
 ///
-/// There is a single, global scope: variables assigned in blocks remain
-/// defined after them.
+/// Each build file has a single, global scope: variables assigned in blocks
+/// remain defined after them. A file included with `subdir` starts with only
+/// the builtins and the values passed to it.
 pub struct Interpreter<W> {
     globals: HashMap<String, Value>,
     build: Build,
+    /// The scope of the build file being run.
+    scope: ScopeId,
+    /// The directory of the root build file, which included directories are
+    /// relative to.
+    root: PathBuf,
+    read: ReadFile,
+    sources: Sources,
+    /// The `subdir` call that included each directory, relative to `root`.
+    subdirs: HashMap<PathBuf, Span>,
     out: W,
 }
 
 impl<W: Write> Interpreter<W> {
+    /// An interpreter for a root build file in the current directory, which
+    /// reads included build files from the file system.
     pub fn new(out: W) -> Self {
-        let globals = builtins::FUNCTIONS
-            .iter()
-            .map(|builtin| (builtin.name.to_owned(), Value::Function(builtin)))
-            .collect();
         Self {
-            globals,
+            globals: builtin_globals(),
             build: Build::default(),
+            scope: ScopeId::ROOT,
+            root: PathBuf::new(),
+            read: Box::new(|path| std::fs::read_to_string(path)),
+            sources: Sources::new(),
+            subdirs: HashMap::new(),
             out,
         }
     }
 
-    /// Runs `ast`, stopping at the first error.
+    /// Sets the directory of the root build file.
+    pub fn root(self, root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            ..self
+        }
+    }
+
+    /// Sets how included build files are read.
+    pub fn read_with(self, read: impl Fn(&Path) -> io::Result<String> + 'static) -> Self {
+        Self {
+            read: Box::new(read),
+            ..self
+        }
+    }
+
+    /// Runs `ast` as the root build file, stopping at the first error.
     pub fn run(&mut self, ast: &Ast) -> Result<()> {
         ast.stmts.iter().try_for_each(|stmt| self.exec(stmt))
+    }
+
+    /// The files read so far. The root build file is added by whoever parses
+    /// it, before running it, so its spans can be rendered too.
+    pub fn sources(&self) -> &Sources {
+        &self.sources
+    }
+
+    pub fn sources_mut(&mut self) -> &mut Sources {
+        &mut self.sources
     }
 
     /// The value of the global variable `name`.
@@ -54,9 +102,80 @@ impl<W: Write> Interpreter<W> {
         self.globals.get(name)
     }
 
-    /// What the program has defined so far.
+    /// What the build files have defined so far.
     pub fn build(&self) -> &Build {
         &self.build
+    }
+
+    /// Runs the build file in the directory `args` names, relative to the
+    /// current build file's, in a scope of its own. Returns its variables
+    /// as a dict.
+    fn subdir(&mut self, args: Args) -> Result<Value> {
+        let arg = &args.positional[0];
+        let Value::Str(given) = &arg.node else {
+            unreachable!("the signature guarantees a string");
+        };
+        let invalid = |message| RuntimeError::InvalidArgument {
+            message,
+            span: arg.span,
+        };
+        let current = &self.build.scope(self.scope).dir;
+        let dir = normalize(&current.join(&**given)).ok_or_else(|| {
+            invalid(format!(
+                "`{given}` must be a relative path to a directory within the root \
+                 build file's directory"
+            ))
+        })?;
+        if dir.as_os_str().is_empty() {
+            return Err(invalid(format!(
+                "`{given}` is the root build file's directory"
+            )));
+        }
+        if let Some(&first) = self.subdirs.get(&dir) {
+            return Err(RuntimeError::DuplicateSubdir {
+                dir: dir.display().to_string(),
+                span: arg.span,
+                first,
+            });
+        }
+
+        let path = self.root.join(&dir).join(BUILD_FILE);
+        let name = path.display().to_string();
+        let text = (self.read)(&path).map_err(|err| RuntimeError::Io {
+            message: format!("failed to read `{name}`: {err}"),
+            span: arg.span,
+        })?;
+        let file = self.sources.add(Source::new(name.clone(), text));
+        let parsed = parse_file(self.sources.get(file).text(), file);
+        if !parsed.diagnostics.is_empty() {
+            return Err(RuntimeError::SyntaxErrors {
+                path: name,
+                diagnostics: parsed.diagnostics,
+                span: arg.span,
+            });
+        }
+        self.subdirs.insert(dir.clone(), arg.span);
+
+        let mut predefined = builtin_globals();
+        for (keyword, value) in &args.keywords {
+            predefined.insert(keyword.name.clone(), value.node.clone());
+        }
+        let scope = self.build.add_scope(dir, self.scope);
+        let outer_scope = mem::replace(&mut self.scope, scope);
+        let outer_globals = mem::replace(&mut self.globals, predefined.clone());
+        let result = self.run(&parsed.ast);
+        let globals = mem::replace(&mut self.globals, outer_globals);
+        self.scope = outer_scope;
+        result?;
+
+        // Builtins and values passed in that are left as they were aren't
+        // the file's own.
+        let variables = globals
+            .into_iter()
+            .filter(|(name, value)| predefined.get(name) != Some(value))
+            .map(|(name, value)| (name.into(), value))
+            .collect();
+        Ok(Value::Dict(Rc::new(variables)))
     }
 
     fn exec(&mut self, stmt: &Stmt) -> Result<()> {
@@ -219,11 +338,17 @@ impl<W: Write> Interpreter<W> {
             }
         }
         let args = builtin.bind(span, receiver, positional, keywords)?;
-        let mut ctx = Context {
-            out: &mut self.out,
-            build: &mut self.build,
-        };
-        (builtin.call)(&mut ctx, args)
+        match builtin.call {
+            Call::Native(call) => {
+                let mut ctx = Context {
+                    out: &mut self.out,
+                    build: &mut self.build,
+                    scope: self.scope,
+                };
+                call(&mut ctx, args)
+            }
+            Call::Intrinsic(Intrinsic::Subdir) => self.subdir(args),
+        }
     }
 
     /// Resolves an assignment target, evaluating its indices left to right.
@@ -280,6 +405,33 @@ impl<W: Write> Interpreter<W> {
         *element_mut(slot, last, true)? = value;
         Ok(())
     }
+}
+
+/// The variables a build file starts with: the builtin functions.
+fn builtin_globals() -> HashMap<String, Value> {
+    builtins::FUNCTIONS
+        .iter()
+        .map(|builtin| (builtin.name.to_owned(), Value::Function(builtin)))
+        .collect()
+}
+
+/// `path` with `.` and `..` resolved, or `None` if it is absolute or `..`
+/// goes above where it starts.
+fn normalize(path: &Path) -> Option<PathBuf> {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normal.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(name) => normal.push(name),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(normal)
 }
 
 /// An assignment target: a variable, followed by the indices of the element
@@ -536,6 +688,121 @@ mod tests {
     fn loop_iterates_original_array() {
         let src = "xs = [1, 2]; for x in xs { xs += [x]; } println(xs);";
         assert_eq!(run(src).unwrap(), "[1, 2, 1, 2]\n");
+    }
+
+    /// Runs `root` as the build file in `/r`, with `files` as the other
+    /// build files, by path relative to `/r`.
+    fn run_files(root: &str, files: &[(&str, &str)]) -> Result<String> {
+        let files: HashMap<PathBuf, String> = files
+            .iter()
+            .map(|(path, text)| (Path::new("/r").join(path), (*text).to_owned()))
+            .collect();
+        let parsed = parse(root);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut out = Vec::new();
+        let mut interpreter = Interpreter::new(&mut out)
+            .root("/r")
+            .read_with(move |path| {
+                files
+                    .get(path)
+                    .cloned()
+                    .ok_or(io::ErrorKind::NotFound.into())
+            });
+        interpreter
+            .sources_mut()
+            .add(Source::new("/r/ob.build", root));
+        interpreter.run(&parsed.ast)?;
+        drop(interpreter);
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn subdir() {
+        // A build file starts with only the builtins and what is passed in.
+        let out = run_files(r#"x = 1; subdir("a");"#, &[("a/ob.build", "println(x);")]);
+        assert_eq!(out.unwrap_err().to_string(), "undefined variable `x`");
+
+        let out = run_files(
+            r#"core = subdir("core");
+               println(core);
+               pw = subdir("./products/../pw", core = core, x = "given");
+               println(pw);"#,
+            &[
+                ("core/ob.build", r#"n = 1; helper = [n];"#),
+                // Values passed in are left out of the result unless they are
+                // reassigned, as are builtins unless they are shadowed.
+                (
+                    "pw/ob.build",
+                    r#"seen = [core["n"], x]; println = 1; y = 2; y = core;"#,
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "{\"helper\": [1], \"n\": 1}\n\
+             {\"println\": 1, \"seen\": [1, \"given\"], \"y\": {\"helper\": [1], \"n\": 1}}\n"
+        );
+    }
+
+    #[test]
+    fn subdir_nests_relative_to_the_includer() {
+        let out = run_files(
+            r#"println(subdir("a")["b"]);"#,
+            &[
+                ("a/ob.build", r#"b = subdir("b")["v"];"#),
+                ("a/b/ob.build", r#"v = "from a/b";"#),
+            ],
+        );
+        assert_eq!(out.unwrap(), "from a/b\n");
+    }
+
+    #[test]
+    fn subdir_errors() {
+        let error = |root: &str, files: &[(&str, &str)]| run_files(root, files).unwrap_err();
+        let a = [("a/ob.build", "")];
+        assert_eq!(
+            error(r#"subdir("a"); subdir("./a/");"#, &a).to_string(),
+            "`a` is already included"
+        );
+        assert_eq!(
+            error(r#"subdir("../a");"#, &a).to_string(),
+            "`../a` must be a relative path to a directory within the root build file's directory"
+        );
+        assert_eq!(
+            error(r#"subdir("/r/a");"#, &a).to_string(),
+            "`/r/a` must be a relative path to a directory within the root build file's directory"
+        );
+        assert_eq!(
+            error(r#"subdir(".");"#, &a).to_string(),
+            "`.` is the root build file's directory"
+        );
+        assert_eq!(
+            error(r#"subdir("b");"#, &a).to_string(),
+            format!(
+                "failed to read `/r/b/ob.build`: {}",
+                io::Error::from(io::ErrorKind::NotFound)
+            )
+        );
+        // A file including itself is caught as a duplicate.
+        assert_eq!(
+            error(r#"subdir("a");"#, &[("a/ob.build", r#"subdir("../a");"#)]).to_string(),
+            "`a` is already included"
+        );
+        let err = error(r#"subdir("a");"#, &[("a/ob.build", "x = ;")]);
+        assert_eq!(err.to_string(), "`/r/a/ob.build` has syntax errors");
+        let diagnostics = err.into_diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].message, "expected an expression, found `;`");
+        assert_ne!(diagnostics[0].span.file, Default::default());
+        assert_eq!(
+            error(
+                r#"subdir("a"); mod("m", "m.c");"#,
+                &[("a/ob.build", r#"mod("m", "n.c");"#)]
+            )
+            .to_string(),
+            "mod `M` is already defined"
+        );
     }
 
     #[test]

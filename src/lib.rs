@@ -15,5 +15,5 @@ pub mod token;
 
 pub use diagnostic::Diagnostic;
 pub use interpreter::{Interpreter, RuntimeError, Value};
-pub use parser::{Parsed, parse};
-pub use source::{Source, Span};
+pub use parser::{Parsed, parse, parse_file};
+pub use source::{FileId, Source, Sources, Span};

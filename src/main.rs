@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use object_builder::lower::lower;
-use object_builder::{Diagnostic, Interpreter, Source, ninja, parse, step};
+use object_builder::{Diagnostic, Interpreter, Source, Sources, ninja, parse_file, step};
 
 const USAGE: &str = concat!(
     "usage: ",
@@ -87,36 +87,44 @@ fn build(options: &Options) -> Result<(), ()> {
 
     let text =
         fs::read_to_string(path).map_err(|err| fail(format!("failed to read `{path}`: {err}")))?;
-    let source = Source::new(path.clone(), text);
-    let parsed = parse(source.text());
+    // Directories included with `subdir` are relative to the build file's.
+    let root = Path::new(path).parent().unwrap_or(Path::new(""));
+    let mut interpreter = Interpreter::new(io::stdout().lock()).root(root);
+    let file = interpreter
+        .sources_mut()
+        .add(Source::new(path.clone(), text));
+    let parsed = parse_file(interpreter.sources().get(file).text(), file);
 
     if options.dump_ast {
         // Ignore write errors, e.g. a closed pipe from `--dump-ast file | head`.
         let _ = write!(io::stdout().lock(), "{}", parsed.ast.tree());
     }
 
-    for diagnostic in &parsed.diagnostics {
-        eprint!("{}", diagnostic.display(&source));
-    }
+    let report = |diagnostics: &[Diagnostic], sources: &Sources| {
+        for diagnostic in diagnostics {
+            eprint!("{}", diagnostic.display(sources));
+        }
+    };
     if !parsed.diagnostics.is_empty() {
+        report(&parsed.diagnostics, interpreter.sources());
         return Err(());
     }
 
-    let mut interpreter = Interpreter::new(io::stdout().lock());
-    interpreter
-        .run(&parsed.ast)
-        .map_err(|err| eprint!("{}", Diagnostic::from(err).display(&source)))?;
+    if let Err(err) = interpreter.run(&parsed.ast) {
+        report(&err.into_diagnostics(), interpreter.sources());
+        return Err(());
+    }
 
-    // Sources are relative to the directory of the build file.
-    let build_file = Path::new(path)
-        .canonicalize()
-        .map_err(|err| fail(format!("failed to resolve `{path}`: {err}")))?;
+    // Paths are resolved against the directory of the build file they are
+    // given in, and ninja needs them absolute.
+    let canonical = |path: &Path| {
+        path.canonicalize()
+            .map_err(|err| fail(format!("failed to resolve `{}`: {err}", path.display())))
+    };
+    let build_file = canonical(Path::new(path))?;
     let source_dir = build_file.parent().expect("a file has a parent directory");
-    let graph = lower(interpreter.build(), source_dir).map_err(|diagnostics| {
-        for diagnostic in &diagnostics {
-            eprint!("{}", diagnostic.display(&source));
-        }
-    })?;
+    let graph = lower(interpreter.build(), source_dir)
+        .map_err(|diagnostics| report(&diagnostics, interpreter.sources()))?;
 
     if options.dump_commands {
         let mut out = io::stdout().lock();
@@ -128,9 +136,16 @@ fn build(options: &Options) -> Result<(), ()> {
     if let Some(dir) = &options.build_dir {
         let ob = env::current_exe()
             .map_err(|err| fail(format!("can't find the path of this executable: {err}")))?;
+        let included = interpreter
+            .sources()
+            .iter()
+            .skip(1)
+            .map(|source| canonical(Path::new(source.name())))
+            .collect::<Result<Vec<_>, _>>()?;
         let setup = ninja::Setup {
             ob: &ob,
             build_file: &build_file,
+            included: &included,
         };
         let contents = ninja::generate(&graph, setup).map_err(|err| fail(err.to_string()))?;
         let file = dir.join("build.ninja");

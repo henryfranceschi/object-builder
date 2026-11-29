@@ -10,13 +10,28 @@ use std::io::Write;
 use std::rc::Rc;
 
 use super::error::RuntimeError;
-use super::schema::{ANY, Field, Mismatch, NUM, PathSegment, STR};
-use super::target::{self, Build};
+use super::schema::{ANY, Field, Mismatch, NUM, PathSegment, STR, Schema};
+use super::target::{self, Build, ScopeId};
 use super::value::{Dict, Type, Value, to_index};
 use crate::ast::{Ident, Spanned};
 use crate::source::Span;
 
 pub type NativeFn = fn(&mut Context<'_>, Args) -> Result<Value, RuntimeError>;
+
+/// How a builtin is run.
+#[derive(Clone, Copy)]
+pub enum Call {
+    /// By calling the function.
+    Native(NativeFn),
+    /// By the interpreter itself, as it needs more than a [`Context`].
+    Intrinsic(Intrinsic),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intrinsic {
+    /// `subdir(dir, name = value, ...)`: runs the build file in `dir`.
+    Subdir,
+}
 
 /// A function or method implemented in Rust.
 pub struct Builtin {
@@ -27,19 +42,33 @@ pub struct Builtin {
     /// Further positional arguments, for variadic builtins. If it is required
     /// at least one must be given.
     pub rest: Option<Field>,
-    /// Keyword arguments; any not listed are rejected.
+    /// Keyword arguments; any not listed are rejected, unless
+    /// `other_keywords` is set.
     pub keywords: &'static [Field],
-    pub call: NativeFn,
+    /// The schema of keyword arguments of any other name, if they are
+    /// allowed.
+    pub other_keywords: Option<Schema>,
+    pub call: Call,
 }
 
 impl Builtin {
     /// A builtin taking no arguments.
     pub const fn new(name: &'static str, call: NativeFn) -> Self {
+        Self::with_call(name, Call::Native(call))
+    }
+
+    /// A builtin the interpreter runs itself, taking no arguments.
+    pub const fn intrinsic(name: &'static str, intrinsic: Intrinsic) -> Self {
+        Self::with_call(name, Call::Intrinsic(intrinsic))
+    }
+
+    const fn with_call(name: &'static str, call: Call) -> Self {
         Self {
             name,
             params: &[],
             rest: None,
             keywords: &[],
+            other_keywords: None,
             call,
         }
     }
@@ -57,6 +86,13 @@ impl Builtin {
 
     pub const fn keywords(self, keywords: &'static [Field]) -> Self {
         Self { keywords, ..self }
+    }
+
+    pub const fn other_keywords(self, schema: Schema) -> Self {
+        Self {
+            other_keywords: Some(schema),
+            ..self
+        }
     }
 
     pub fn arity(&self) -> Arity {
@@ -101,12 +137,24 @@ impl Builtin {
         }
 
         for (i, (keyword, arg)) in keywords.iter().enumerate() {
-            let Some(field) = self.keywords.iter().find(|f| f.name == keyword.name) else {
-                return Err(RuntimeError::UnknownKeyword {
-                    function: self.name,
-                    keyword: keyword.name.clone(),
-                    span: keyword.span,
-                });
+            let other;
+            let field = match (
+                self.keywords.iter().find(|f| f.name == keyword.name),
+                self.other_keywords,
+            ) {
+                (Some(field), _) => field,
+                (None, Some(schema)) => {
+                    // Named `keyword` in messages, as the name isn't static.
+                    other = Field::optional("keyword", schema);
+                    &other
+                }
+                (None, None) => {
+                    return Err(RuntimeError::UnknownKeyword {
+                        function: self.name,
+                        keyword: keyword.name.clone(),
+                        span: keyword.span,
+                    });
+                }
             };
             if let Some((first, _)) = keywords[..i].iter().find(|(k, _)| k.name == keyword.name) {
                 return Err(RuntimeError::DuplicateKeyword {
@@ -144,7 +192,7 @@ impl Builtin {
         RuntimeError::ArgumentMismatch {
             function: self.name,
             param: param.name,
-            mismatch,
+            mismatch: Box::new(mismatch),
             span,
         }
     }
@@ -196,6 +244,8 @@ impl fmt::Display for Arity {
 pub struct Context<'a> {
     pub out: &'a mut dyn Write,
     pub build: &'a mut Build,
+    /// The scope of the build file being run.
+    pub scope: ScopeId,
 }
 
 /// The arguments of a call, already checked against the builtin's signature.
@@ -281,6 +331,9 @@ pub static FUNCTIONS: &[Builtin] = &[
         .rest(Field::required("sources", target::SOURCES))
         .keywords(target::PROGRAM_KEYWORDS),
     Builtin::new("defaults", target::defaults).keywords(target::DEFAULTS_KEYWORDS),
+    Builtin::intrinsic("subdir", Intrinsic::Subdir)
+        .params(&[Field::required("dir", STR)])
+        .other_keywords(ANY),
 ];
 
 /// Methods available on every value.
@@ -403,7 +456,7 @@ fn dict_entries(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interpreter::schema::{BOOL, Schema};
+    use crate::interpreter::schema::BOOL;
 
     #[test]
     fn signatures_are_well_formed() {

@@ -13,7 +13,7 @@ use crate::ast::{
 };
 use crate::diagnostic::Diagnostic;
 use crate::lexer::{self, Lexer};
-use crate::source::Span;
+use crate::source::{FileId, Span};
 use crate::token::{Token, TokenKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,8 +77,15 @@ pub struct Parsed {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Parses `src` as the file with the default [`FileId`], which is the only
+/// file when there is just one.
 pub fn parse(src: &str) -> Parsed {
-    Parser::new(src).parse()
+    parse_file(src, FileId::default())
+}
+
+/// Parses `src`, the text of `file`.
+pub fn parse_file(src: &str, file: FileId) -> Parsed {
+    Parser::new(src, file).parse()
 }
 
 pub struct Parser<'src> {
@@ -91,11 +98,11 @@ pub struct Parser<'src> {
 }
 
 impl<'src> Parser<'src> {
-    pub fn new(src: &'src str) -> Self {
+    pub fn new(src: &'src str, file: FileId) -> Self {
         let mut parser = Self {
             src,
-            lexer: Lexer::new(src),
-            current: Token::new(TokenKind::Eof, Span::default()),
+            lexer: Lexer::new(src, file),
+            current: Token::new(TokenKind::Eof, Span::new(file, 0, 0)),
             lookahead: VecDeque::new(),
             diagnostics: Vec::new(),
         };

@@ -68,7 +68,7 @@ pub enum RuntimeError {
     ArgumentMismatch {
         function: &'static str,
         param: &'static str,
-        mismatch: Mismatch,
+        mismatch: Box<Mismatch>,
         span: Span,
     },
     UnknownKeyword {
@@ -105,6 +105,19 @@ pub enum RuntimeError {
         message: String,
         span: Span,
     },
+    /// A directory included by more than one call to `subdir`.
+    DuplicateSubdir {
+        dir: String,
+        span: Span,
+        first: Span,
+    },
+    /// The build file of a directory included by `subdir` doesn't parse.
+    /// `diagnostics` describe the errors in it.
+    SyntaxErrors {
+        path: String,
+        diagnostics: Vec<Diagnostic>,
+        span: Span,
+    },
     Io {
         message: String,
         span: Span,
@@ -128,6 +141,8 @@ impl RuntimeError {
             | Self::ArgumentMismatch { span, .. }
             | Self::UnknownKeyword { span, .. }
             | Self::DuplicateKeyword { span, .. }
+            | Self::DuplicateSubdir { span, .. }
+            | Self::SyntaxErrors { span, .. }
             | Self::InvalidAssignTarget { span }
             | Self::DuplicateTarget { span, .. }
             | Self::DuplicateDefault { span, .. }
@@ -218,6 +233,8 @@ impl fmt::Display for RuntimeError {
             Self::DuplicateDefault { keyword, .. } => {
                 write!(f, "the default `{keyword}` is already set")
             }
+            Self::DuplicateSubdir { dir, .. } => write!(f, "`{dir}` is already included"),
+            Self::SyntaxErrors { path, .. } => write!(f, "`{path}` has syntax errors"),
             Self::InvalidArgument { message, .. } | Self::Io { message, .. } => {
                 f.write_str(message)
             }
@@ -226,6 +243,17 @@ impl fmt::Display for RuntimeError {
 }
 
 impl std::error::Error for RuntimeError {}
+
+impl RuntimeError {
+    /// The diagnostics to report: those of the included file for syntax
+    /// errors in one, otherwise just this error's.
+    pub fn into_diagnostics(self) -> Vec<Diagnostic> {
+        match self {
+            RuntimeError::SyntaxErrors { diagnostics, .. } => diagnostics,
+            err => vec![err.into()],
+        }
+    }
+}
 
 impl From<RuntimeError> for Diagnostic {
     fn from(err: RuntimeError) -> Self {
@@ -239,6 +267,9 @@ impl From<RuntimeError> for Diagnostic {
             }
             RuntimeError::DuplicateDefault { first, .. } => {
                 diagnostic.with_label(first, "first set here")
+            }
+            RuntimeError::DuplicateSubdir { first, .. } => {
+                diagnostic.with_label(first, "first included here")
             }
             _ => diagnostic,
         }

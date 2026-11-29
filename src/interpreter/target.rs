@@ -2,13 +2,14 @@
 //! define them.
 //!
 //! Targets are checked when they are defined, so lowering can rely on their
-//! names and options being valid. Build-wide defaults are not applied here:
-//! they are kept separately and merged in by lowering, so it doesn't matter
-//! whether `defaults` is called before or after the targets it affects.
+//! names and options being valid. Defaults are not applied here: each build
+//! file's are kept in its [`Scope`] and merged in by lowering, so it doesn't
+//! matter whether `defaults` is called before or after the targets it
+//! affects.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::builtins::{Args, Context};
@@ -50,6 +51,9 @@ pub struct Target {
     /// The library, uppercased, or `None` for the build's default library.
     pub lib: Option<Rc<str>>,
     pub definition: Definition,
+    /// The scope of the build file that defined it, whose directory its
+    /// paths are relative to and whose defaults apply to it.
+    pub scope: ScopeId,
     /// The call that defined the target or, for a module made from a source
     /// given to a program, that source.
     pub span: Span,
@@ -104,19 +108,62 @@ impl fmt::Display for Target {
     }
 }
 
-/// Everything a build file defines.
-#[derive(Debug, Default)]
+/// Everything the build files define.
+#[derive(Debug)]
 pub struct Build {
     targets: Vec<Rc<Target>>,
     /// Where each target was defined, to reject duplicates.
     defined: HashMap<TargetKey, Span>,
-    defaults: Defaults,
+    /// The root build file's scope, then one for each `subdir`, in the order
+    /// they were included.
+    scopes: Vec<Scope>,
+}
+
+impl Default for Build {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            defined: HashMap::new(),
+            scopes: vec![Scope {
+                dir: PathBuf::new(),
+                parent: None,
+                defaults: Defaults::default(),
+            }],
+        }
+    }
+}
+
+/// Identifies a [`Scope`] of a [`Build`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ScopeId(usize);
+
+impl ScopeId {
+    /// The root build file's scope.
+    pub const ROOT: ScopeId = ScopeId(0);
+
+    /// The position of the scope in [`Build::scopes`].
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// What a build file sets for the targets it defines.
+#[derive(Debug)]
+pub struct Scope {
+    /// The build file's directory, relative to the root build file's
+    /// directory, which is the empty path.
+    pub dir: PathBuf,
+    /// The scope of the build file that included this one with `subdir`,
+    /// whose defaults this one's override.
+    pub parent: Option<ScopeId>,
+    pub defaults: Defaults,
 }
 
 /// What makes a target distinct: its kind, name and library.
 type TargetKey = (TargetKind, Rc<str>, Option<Rc<str>>);
 
-/// Build-wide defaults, each with the span of the keyword that set it.
+/// The defaults one build file sets, each with the span of the keyword that
+/// set it.
 #[derive(Debug, Default)]
 pub struct Defaults {
     pub lib: Option<Spanned<Rc<str>>>,
@@ -133,8 +180,28 @@ impl Build {
         &self.targets
     }
 
-    pub fn defaults(&self) -> &Defaults {
-        &self.defaults
+    pub fn scope(&self, id: ScopeId) -> &Scope {
+        &self.scopes[id.0]
+    }
+
+    /// `id` and the scopes it is nested in, innermost first.
+    pub fn scope_chain(&self, id: ScopeId) -> impl Iterator<Item = (ScopeId, &Scope)> {
+        std::iter::successors(Some(id), |&id| self.scope(id).parent).map(|id| (id, self.scope(id)))
+    }
+
+    /// The scopes, in the order they were added, with the root first.
+    pub fn scopes(&self) -> impl Iterator<Item = (ScopeId, &Scope)> {
+        self.scopes.iter().enumerate().map(|(i, s)| (ScopeId(i), s))
+    }
+
+    /// Adds the scope of a build file in `dir`, included from `parent`.
+    pub(crate) fn add_scope(&mut self, dir: PathBuf, parent: ScopeId) -> ScopeId {
+        self.scopes.push(Scope {
+            dir,
+            parent: Some(parent),
+            defaults: Defaults::default(),
+        });
+        ScopeId(self.scopes.len() - 1)
     }
 
     /// Adds a target, rejecting it if one of the same kind, name and library
@@ -244,6 +311,7 @@ pub fn define_mod(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeErr
         name,
         lib,
         definition: Definition::Mod(module),
+        scope: ctx.scope,
         span: args.span,
     })?;
     Ok(Value::Target(target))
@@ -303,6 +371,7 @@ fn define_program(
                     name: module_name(path, span)?,
                     lib: lib.clone(),
                     definition: Definition::Mod(module),
+                    scope: ctx.scope,
                     span,
                 })?
             }
@@ -334,23 +403,30 @@ fn define_program(
         name,
         lib,
         definition,
+        scope: ctx.scope,
         span: args.span,
     })?;
     Ok(Value::Target(target))
 }
 
 /// `defaults(lib =, include_dirs =, pgm =, srvpgm =, rpgle =, ...)`: sets
-/// build-wide defaults: the library of targets that don't give one, include
-/// directories searched after a module's own, and options for each command,
-/// which a target's own options override parameter by parameter.
+/// defaults for the targets of this build file and the ones it includes: the
+/// library of targets that don't give one, include directories searched
+/// after a module's own, and options for each command, which a target's own
+/// options override parameter by parameter.
+///
+/// An included build file's defaults are combined with its includer's the
+/// same way: its library replaces the includer's, its include directories
+/// are searched first, and its options override the includer's parameter by
+/// parameter.
 ///
 /// There is no default for `bind`: binding to a service program makes a
 /// dependency, which should be visible where the target is defined.
 ///
-/// Each default can only be set once, so that where the call is doesn't
-/// matter.
+/// Each default can only be set once in a file, so that where the call is
+/// doesn't matter.
 pub fn defaults(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    let defaults = &mut ctx.build.defaults;
+    let defaults = &mut ctx.build.scopes[ctx.scope.0].defaults;
     for (keyword, value) in &args.keywords {
         let first = match keyword.name.as_str() {
             "lib" => match &defaults.lib {
@@ -682,7 +758,7 @@ mod tests {
             r#"pgm("main", "main.rpgle");
                defaults(lib = "pwlib", rpgle = {"tgtrls": "V7R4M0"}, pgm = {"actgrp": "*new"});"#,
         );
-        let defaults = build.defaults();
+        let defaults = &build.scope(ScopeId::ROOT).defaults;
         assert_eq!(defaults.lib.as_ref().map(|l| &*l.node), Some("PWLIB"));
         let options: Vec<_> = defaults
             .options
@@ -826,7 +902,10 @@ mod tests {
         let mut out = Vec::new();
         let err = Interpreter::new(&mut out).run(&parsed.ast).unwrap_err();
         let diagnostic = crate::Diagnostic::from(err);
-        assert_eq!(diagnostic.labels[0].span, Span { start: 0, end: 19 });
+        assert_eq!(
+            diagnostic.labels[0].span,
+            Span::new(Default::default(), 0, 19)
+        );
     }
 
     #[test]

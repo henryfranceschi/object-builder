@@ -6,11 +6,15 @@
 //! Ninja runs in the build directory, and keeps depfiles under `deps/`.
 //!
 //! Ninja also rebuilds a step when its command changes, so changing a
-//! target's options rebuilds it, and regenerates `build.ninja` when the
-//! build file changes.
+//! target's options rebuilds it, and regenerates `build.ninja` when a build
+//! file changes.
+//!
+//! Each directory included with `subdir` gets a phony target named after it,
+//! e.g. `ninja products/pw`, which builds the objects its build files define
+//! and whatever they use.
 
 use std::fmt::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::lower::{Graph, Step};
 
@@ -20,7 +24,10 @@ use crate::lower::{Graph, Step};
 pub struct Setup<'a> {
     /// The `ob` executable that runs the steps.
     pub ob: &'a Path,
+    /// The root build file.
     pub build_file: &'a Path,
+    /// The build files it included, which `build.ninja` also depends on.
+    pub included: &'a [PathBuf],
 }
 
 /// A value ninja can't hold.
@@ -54,12 +61,26 @@ pub fn generate(graph: &Graph, setup: Setup<'_>) -> Result<String, Error> {
     writeln!(w).unwrap();
     w.push_str(RULES);
     writeln!(w).unwrap();
-    writeln!(w, "build build.ninja: regenerate {}", path(&build_file)?).unwrap();
+    write!(w, "build build.ninja: regenerate {}", path(&build_file)?).unwrap();
+    for included in setup.included {
+        write!(w, " {}", path(&included.to_string_lossy())?).unwrap();
+    }
+    writeln!(w).unwrap();
     writeln!(w, "  build_file = {}", value(&shell_quote(&build_file))?).unwrap();
 
     for step in &graph.steps {
         writeln!(w).unwrap();
         self::step(w, graph, step)?;
+    }
+    if !graph.groups.is_empty() {
+        writeln!(w).unwrap();
+    }
+    for group in &graph.groups {
+        write!(w, "build {}: phony", path(&group.dir.to_string_lossy())?).unwrap();
+        for &index in &group.steps {
+            write!(w, " {}", path(&graph.steps[index].object.path())?).unwrap();
+        }
+        writeln!(w).unwrap();
     }
     Ok(out)
 }
@@ -185,6 +206,7 @@ mod tests {
             Setup {
                 ob: Path::new("/opt/ob/bin/ob"),
                 build_file: Path::new("/proj/ob.build"),
+                included: &[],
             },
         )
     }
@@ -224,6 +246,44 @@ mod tests {
                  $$5'\\'')'\n"
             )
         );
+    }
+
+    #[test]
+    fn groups() {
+        let mut interpreter = Interpreter::new(std::io::sink())
+            .root("/proj")
+            .read_with(|path| match path.to_str() {
+                Some("/proj/pw/ob.build") => Ok(r#"pgm("p", "p.rpgle"); subdir("sub");"#.into()),
+                Some("/proj/pw/sub/ob.build") => Ok(r#"mod("m", "m.c");"#.into()),
+                _ => Err(std::io::ErrorKind::NotFound.into()),
+            });
+        let parsed = parse(r#"defaults(lib = "l"); subdir("pw"); mod("r", "r.c");"#);
+        interpreter
+            .sources_mut()
+            .add(crate::Source::new("ob.build", ""));
+        interpreter.run(&parsed.ast).unwrap();
+        let graph = lower(interpreter.build(), Path::new("/proj")).unwrap();
+        let included = [
+            PathBuf::from("/proj/pw/ob.build"),
+            PathBuf::from("/proj/pw/sub/ob.build"),
+        ];
+        let ninja = generate(
+            &graph,
+            Setup {
+                ob: Path::new("/ob"),
+                build_file: Path::new("/proj/ob.build"),
+                included: &included,
+            },
+        )
+        .unwrap();
+        assert!(ninja.contains(
+            "build build.ninja: regenerate /proj/ob.build /proj/pw/ob.build /proj/pw/sub/ob.build\n"
+        ));
+        assert!(ninja.ends_with(
+            "\n\nbuild pw: phony /QSYS.LIB/L.LIB/P.MODULE /QSYS.LIB/L.LIB/P.PGM \
+             /QSYS.LIB/L.LIB/M.MODULE\n\
+             build pw/sub: phony /QSYS.LIB/L.LIB/M.MODULE\n"
+        ));
     }
 
     #[test]

@@ -1,0 +1,2 @@
+# Uses the root's defaults as they are.
+core_srv = srvpgm("core_srv", "core1.rpgle", "core2.rpgle");

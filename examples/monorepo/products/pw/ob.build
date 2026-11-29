@@ -1,0 +1,16 @@
+# Overrides the library; the root's other defaults still apply. This only
+# affects this file and the ones it includes.
+defaults(lib = "pwlib", rpgle = {"dbgview": "*all"});
+
+# Paths are relative to this file's directory.
+pw_srv = srvpgm(
+    "pw_srv",
+    "pw_srv1.rpgle",
+    "pw_srv2.rpgle",
+    include_dirs = ["QRPGLEINC"],
+    bind = [core["core_srv"]],
+);
+
+for name in ["pw_wrkcfg", "pw_wrkmnu"] {
+    pgm(name, name + ".rpgle", bind = [pw_srv]);
+}

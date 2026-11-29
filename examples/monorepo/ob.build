@@ -1,0 +1,19 @@
+# The root build file of a monorepo with a build file for each product.
+# Run `ob` on this file only: products are included with `subdir`.
+
+defaults(
+    lib = "devlib",
+    # Relative to this file, and searched after a product's own.
+    include_dirs = ["shared/QRPGLEINC"],
+    rpgle = {"dbgview": "*source", "tgtrls": "V7R4M0"},
+);
+
+# Runs products/core/ob.build in a scope of its own, and returns its
+# variables as a dict.
+core = subdir("products/core");
+
+# Keyword arguments are variables in the included file: this is how a
+# product gets what it uses from the others.
+pw = subdir("products/pw", core = core);
+
+println(pw["pw_srv"]);
