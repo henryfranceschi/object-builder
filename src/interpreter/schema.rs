@@ -83,7 +83,11 @@ pub enum PathSegment {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MismatchKind {
-    Type { expected: Schema, found: Type },
+    /// `found` describes the value: its type, or for a target its kind.
+    Type {
+        expected: Schema,
+        found: &'static str,
+    },
     MissingKey(&'static str),
     UnexpectedKey(Rc<str>),
 }
@@ -112,7 +116,7 @@ impl Schema {
         let mismatch = || {
             Mismatch::new(MismatchKind::Type {
                 expected: *self,
-                found: value.ty(),
+                found: describe(value),
             })
         };
         match (self, value) {
@@ -187,6 +191,19 @@ impl Schema {
             Schema::Union(options) => options.iter().any(|o| o.accepts_type(ty)),
             Schema::Named(_, schema) => schema.accepts_type(ty),
         }
+    }
+}
+
+/// What a value is, in the terms schemas use: `mod target` rather than just
+/// `target`, as schemas can ask for a kind of target.
+fn describe(value: &Value) -> &'static str {
+    match (value, value.ty()) {
+        (Value::Target(target), _) => match target.kind() {
+            TargetKind::Mod => "mod target",
+            TargetKind::Pgm => "pgm target",
+            TargetKind::Srvpgm => "srvpgm target",
+        },
+        (_, ty) => ty.as_str(),
     }
 }
 

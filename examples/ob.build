@@ -35,7 +35,8 @@ pw_srv = srvpgm(
 names = ["pw_wrkcfg", "pw_wrkmnu"];
 pgms = [];
 for name in names {
-    pgms += [pgm(name, name + ".rpgle", options = {"alwupd": "*yes"})];
+    # Each program binds to the main service program.
+    pgms += [pgm(name, name + ".rpgle", bind = [pw_srv], options = {"alwupd": "*yes"})];
 }
 println(pw_srv, pgms);
 

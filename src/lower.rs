@@ -238,20 +238,34 @@ impl Lowering<'_> {
                     TargetKind::Pgm => (&cl::CRTPGM, "PGM"),
                     _ => (&cl::CRTSRVPGM, "SRVPGM"),
                 };
+                // A target can only use targets defined before it, which have
+                // been lowered already, unless they failed and were reported.
                 let mut inputs = Vec::new();
-                let mut modules = Vec::new();
-                for module in &program.modules {
-                    // A module that failed to lower has been reported.
-                    let Some(&index) = self.indices.get(&Rc::as_ptr(module)) else {
-                        return;
-                    };
-                    inputs.push(index);
-                    modules.push(self.steps[index].object.qualified());
-                }
+                let mut objects = |targets: &[Rc<Target>]| {
+                    let mut objects = Vec::new();
+                    for target in targets {
+                        let &index = self.indices.get(&Rc::as_ptr(target))?;
+                        inputs.push(index);
+                        objects.push(self.steps[index].object.qualified());
+                    }
+                    Some(objects)
+                };
+                let Some(modules) = objects(&program.modules) else {
+                    return;
+                };
+                let Some(srvpgms) = objects(&program.bind) else {
+                    return;
+                };
                 let mut params = vec![
                     param(name_param, object.qualified()),
                     param("MODULE", ClValue::List(modules)),
                 ];
+                if !srvpgms.is_empty() {
+                    // Each service program is an element of its own, which
+                    // could also give its activation.
+                    let srvpgms = srvpgms.into_iter().map(|s| ClValue::List(vec![s]));
+                    params.push(param("BNDSRVPGM", ClValue::List(srvpgms.collect())));
+                }
                 let mut options = self.options(command, &program.options);
                 // Without binder source, which isn't supported yet, a service
                 // program can only export everything.
@@ -453,6 +467,30 @@ mod tests {
                  INCDIR('/home/me/proj/inc' '/shared/inc') OPTION(*EVENTF)",
             ]
         );
+    }
+
+    #[test]
+    fn binding() {
+        let graph = lower_src(
+            r#"core = srvpgm("core", "core.rpgle", lib = "corelib");
+               util = srvpgm("util", "util.rpgle", bind = [core], lib = "l");
+               pgm("p", "p.rpgle", bind = [util, core], lib = "l");"#,
+        )
+        .unwrap();
+        let commands: Vec<_> = graph.steps.iter().map(|s| s.command.to_string()).collect();
+        assert_eq!(
+            commands,
+            [
+                "CRTRPGMOD MODULE(CORELIB/CORE) SRCSTMF('/home/me/proj/core.rpgle') OPTION(*EVENTF)",
+                "CRTSRVPGM SRVPGM(CORELIB/CORE) MODULE(CORELIB/CORE) EXPORT(*ALL)",
+                "CRTRPGMOD MODULE(L/UTIL) SRCSTMF('/home/me/proj/util.rpgle') OPTION(*EVENTF)",
+                "CRTSRVPGM SRVPGM(L/UTIL) MODULE(L/UTIL) BNDSRVPGM((CORELIB/CORE)) EXPORT(*ALL)",
+                "CRTRPGMOD MODULE(L/P) SRCSTMF('/home/me/proj/p.rpgle') OPTION(*EVENTF)",
+                "CRTPGM PGM(L/P) MODULE(L/P) BNDSRVPGM((L/UTIL) (CORELIB/CORE))",
+            ]
+        );
+        assert_eq!(graph.steps[3].inputs, [2, 1]);
+        assert_eq!(graph.steps[5].inputs, [4, 3, 1]);
     }
 
     #[test]

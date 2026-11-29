@@ -78,6 +78,8 @@ pub struct Module {
 pub struct Program {
     /// Mod targets, in the order given.
     pub modules: Vec<Rc<Target>>,
+    /// Srvpgm targets the program binds to, in the order given.
+    pub bind: Vec<Rc<Target>>,
     /// Parameters for CRTPGM or CRTSRVPGM.
     pub options: Options,
 }
@@ -182,6 +184,7 @@ pub const SOURCES: Schema = Schema::Union(&[
 
 const LIB: Field = Field::optional("lib", STR);
 const INCLUDE_DIRS: Field = Field::optional("include_dirs", Schema::Array(&STR));
+const BIND: Field = Field::optional("bind", Schema::Array(&Schema::Target(TargetKind::Srvpgm)));
 
 /// Options for each language, in the order of [`Language::ALL`].
 const LANGUAGE_OPTIONS: [Field; 6] = [
@@ -196,7 +199,7 @@ const LANGUAGE_OPTIONS: [Field; 6] = [
 pub const MOD_KEYWORDS: &[Field] = &[LIB, INCLUDE_DIRS, Field::optional("options", OPTIONS)];
 
 pub const PROGRAM_KEYWORDS: &[Field] =
-    &with_language_options::<3, 9>([LIB, INCLUDE_DIRS, Field::optional("options", OPTIONS)]);
+    &with_language_options::<4, 10>([LIB, INCLUDE_DIRS, BIND, Field::optional("options", OPTIONS)]);
 
 pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<4, 10>([
     LIB,
@@ -246,8 +249,8 @@ pub fn define_mod(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeErr
     Ok(Value::Target(target))
 }
 
-/// `pgm(name, sources..., lib =, include_dirs =, options =, rpgle =, ...)`:
-/// a program bound from modules.
+/// `pgm(name, sources..., lib =, include_dirs =, bind =, options =, rpgle =, ...)`:
+/// a program bound from modules, and to the service programs in `bind`.
 ///
 /// A source path is shorthand for a module named after the file, in the
 /// program's library, with the program's include directories and its options
@@ -256,8 +259,8 @@ pub fn define_pgm(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeErr
     define_program(ctx, args, TargetKind::Pgm)
 }
 
-/// `srvpgm(name, sources..., lib =, options =, rpgle =, ...)`: a service
-/// program, with sources as for `pgm`.
+/// `srvpgm(name, sources..., lib =, include_dirs =, bind =, options =, rpgle =, ...)`:
+/// a service program, with sources and binding as for `pgm`.
 pub fn define_srvpgm(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_program(ctx, args, TargetKind::Srvpgm)
 }
@@ -317,7 +320,12 @@ fn define_program(
         ));
     }
 
-    let program = Program { modules, options };
+    let bind = args.keyword("bind").map_or(Ok(Vec::new()), srvpgms)?;
+    let program = Program {
+        modules,
+        bind,
+        options,
+    };
     let definition = match kind {
         TargetKind::Pgm => Definition::Pgm(program),
         _ => Definition::Srvpgm(program),
@@ -335,6 +343,9 @@ fn define_program(
 /// build-wide defaults: the library of targets that don't give one, include
 /// directories searched after a module's own, and options for each command,
 /// which a target's own options override parameter by parameter.
+///
+/// There is no default for `bind`: binding to a service program makes a
+/// dependency, which should be visible where the target is defined.
 ///
 /// Each default can only be set once, so that where the call is doesn't
 /// matter.
@@ -436,6 +447,33 @@ fn paths(arg: &Spanned<Value>) -> Result<Vec<Rc<str>>, RuntimeError> {
             path => Ok(path.clone()),
         })
         .collect()
+}
+
+/// An array of srvpgm targets, none given twice.
+fn srvpgms(arg: &Spanned<Value>) -> Result<Vec<Rc<Target>>, RuntimeError> {
+    let Value::Array(items) = &arg.node else {
+        unreachable!(
+            "the signature should guarantee an array, found {}",
+            arg.node.ty()
+        );
+    };
+    let mut targets: Vec<Rc<Target>> = Vec::new();
+    for item in items.iter() {
+        let Value::Target(target) = item else {
+            unreachable!(
+                "the signature allows only srvpgm targets, found {}",
+                item.ty()
+            );
+        };
+        if targets.iter().any(|t| Rc::ptr_eq(t, target)) {
+            return Err(invalid(
+                arg.span,
+                format!("{target} is bound more than once"),
+            ));
+        }
+        targets.push(target.clone());
+    }
+    Ok(targets)
 }
 
 /// The name of the module made from a source given to a program: its file
@@ -694,6 +732,18 @@ mod tests {
         );
         assert_eq!(error(r#"pgm("p", []);"#), "`pgm` needs at least one source");
         assert_eq!(
+            error(r#"s = srvpgm("s", "s.rpgle"); pgm("p", "p.rpgle", bind = [s, s]);"#),
+            "srvpgm S is bound more than once"
+        );
+        assert_eq!(
+            error(r#"pgm("p", "p.rpgle", bind = [mod("m", "m.rpgle")]);"#),
+            "`pgm` expects `bind[0]` to be srvpgm target, found mod target"
+        );
+        assert_eq!(
+            error(r#"s = srvpgm("s", "s.rpgle"); defaults(bind = [s]);"#),
+            "`defaults` has no keyword argument `bind`"
+        );
+        assert_eq!(
             error(r#"pgm("p", 1);"#),
             "`pgm` expects `sources[0]` to be string or mod target or array of \
              (string or mod target), found number"
@@ -706,7 +756,7 @@ mod tests {
         assert_eq!(
             error(r#"srvpgm("s", "a.rpgle", options = {"BndSrvPgm": "x"});"#),
             "the CRTSRVPGM parameter `BNDSRVPGM` can't be set in options: \
-             binding to service programs is managed by the build"
+             the service programs to bind to are given with `bind`"
         );
         assert_eq!(
             error(r#"mod("a", "a.rpgle", options = {"option": ["*srcstmt", "*noeventf"]});"#),

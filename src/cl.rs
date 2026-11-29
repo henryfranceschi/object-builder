@@ -209,7 +209,7 @@ pub static CRTSQLRPGI: Command = Command {
 };
 
 const MODULES: &str = "the modules come from the program's sources";
-const BINDING: &str = "binding to service programs is managed by the build";
+const BINDING: &str = "the service programs to bind to are given with `bind`";
 
 pub static CRTPGM: Command = Command {
     name: "CRTPGM",
