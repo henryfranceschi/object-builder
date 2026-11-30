@@ -1,20 +1,20 @@
 //! `ob step`: runs one step of a generated ninja build on the IBM i.
 //!
 //! ```text
-//! ob step --target <object path> [--events <member path> --depfile <path>] -- <CL command>
+//! ob step --target <object path> [--curlib <lib>] [--events <member path> --depfile <path>] -- <CL command>
 //! ```
 //!
-//! It runs the CL command with PASE's `system` utility. For a compile, it
-//! then copies the events member to a stream file next to the depfile and
-//! writes the depfile from it, naming `--target` as what depends on the
-//! files the compile read.
+//! It makes `--curlib` the current library of its job, so the command finds
+//! the objects it refers to without a library, then runs the command in a
+//! job of its own, which inherits that library list. For a compile, it then copies the events member to a stream
+//! file next to the depfile and writes the depfile from it, naming
+//! `--target` as what depends on the files the compile read.
 //!
-//! Each `system` call starts an IBM i job, which is slow; a backend with
-//! persistent jobs is planned for that.
+//! Each step is a process, and so an IBM i job, which is slow to start; a
+//! backend with persistent jobs is planned for that.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::evfevent;
 
@@ -22,6 +22,7 @@ use crate::evfevent;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Args {
     pub target: String,
+    pub curlib: Option<String>,
     pub events: Option<Events>,
     pub command: String,
 }
@@ -33,16 +34,17 @@ pub struct Events {
     pub depfile: PathBuf,
 }
 
-pub const USAGE: &str =
-    "usage: ob step --target <object> [--events <member> --depfile <path>] -- <CL command>";
+pub const USAGE: &str = "usage: ob step --target <object> [--curlib <lib>] [--events <member> --depfile <path>] -- <CL command>";
 
 impl Args {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut args = args.into_iter();
-        let (mut target, mut member, mut depfile, mut command) = (None, None, None, None);
+        let (mut target, mut curlib, mut member, mut depfile, mut command) =
+            (None, None, None, None, None);
         while let Some(arg) = args.next() {
             let slot = match arg.as_str() {
                 "--target" => &mut target,
+                "--curlib" => &mut curlib,
                 "--events" => &mut member,
                 "--depfile" => &mut depfile,
                 "--" => {
@@ -71,6 +73,7 @@ impl Args {
         };
         Ok(Self {
             target,
+            curlib,
             events,
             command,
         })
@@ -80,7 +83,12 @@ impl Args {
 /// Runs the step, returning whether its command succeeded. An error is a
 /// failure of the step itself, such as an unreadable events file.
 pub fn run(args: &Args) -> Result<bool, String> {
-    if !system(&args.command)? {
+    if let Some(lib) = &args.curlib
+        && !cl(&format!("CHGCURLIB CURLIB({lib})"), Job::This)?
+    {
+        return Err(format!("couldn't make `{lib}` the current library"));
+    }
+    if !cl(&args.command, Job::Spawned)? {
         return Ok(false);
     }
     if let Some(events) = &args.events {
@@ -98,11 +106,14 @@ fn write_depfile(target: &str, events: &Events) -> Result<(), String> {
     // CPYTOSTMF wants an absolute path, as the job's current directory may
     // not be ours.
     let copy = absolute(&copy)?;
-    let copied = system(&format!(
-        "CPYTOSTMF FROMMBR({}) TOSTMF({}) STMFOPT(*REPLACE) STMFCCSID(1208)",
-        cl_string(&events.member),
-        cl_string(&copy.to_string_lossy()),
-    ))?;
+    let copied = cl(
+        &format!(
+            "CPYTOSTMF FROMMBR({}) TOSTMF({}) STMFOPT(*REPLACE) STMFCCSID(1208)",
+            cl_string(&events.member),
+            cl_string(&copy.to_string_lossy()),
+        ),
+        Job::This,
+    )?;
     if !copied {
         return Err(format!(
             "couldn't copy the events member `{}`",
@@ -116,9 +127,48 @@ fn write_depfile(target: &str, events: &Events) -> Result<(), String> {
         .map_err(|err| format!("can't write `{}`: {err}", events.depfile.display()))
 }
 
-/// Runs a CL command with `system`, returning whether it succeeded.
-fn system(command: &str) -> Result<bool, String> {
-    Command::new("system")
+/// Where a CL command runs.
+#[derive(Clone, Copy)]
+enum Job {
+    /// This process's job, so its changes, such as to the library list,
+    /// last for the commands after it.
+    This,
+    /// A new job, which starts with this one's library list. Needed for
+    /// commands that run PASE programs, such as the C++ compiler, because a
+    /// job can only run one PASE program, and this one is.
+    Spawned,
+}
+
+/// Runs a CL command, returning whether it succeeded. Its messages go to
+/// stdout, and errors to stderr.
+#[cfg(target_os = "aix")]
+fn cl(command: &str, job: Job) -> Result<bool, String> {
+    use std::ffi::{CString, c_char, c_int};
+
+    unsafe extern "C" {
+        /// PASE's libc (as400_protos.h): runs a CL command, returning 0 on
+        /// success and -1 if it fails.
+        fn systemCL(cmd: *const c_char, flags: c_int) -> c_int;
+    }
+    const SYSTEMCL_MSG_STDOUT: c_int = 0x1;
+    const SYSTEMCL_MSG_STDERR: c_int = 0x2;
+    const SYSTEMCL_SPAWN: c_int = 0x100;
+
+    let command =
+        CString::new(command).map_err(|_| format!("`{command}` contains a NUL character"))?;
+    let mut flags = SYSTEMCL_MSG_STDOUT | SYSTEMCL_MSG_STDERR;
+    if let Job::Spawned = job {
+        flags |= SYSTEMCL_SPAWN;
+    }
+    // SAFETY: `command` is a valid NUL-terminated string.
+    let status = unsafe { systemCL(command.as_ptr(), flags) };
+    Ok(status == 0)
+}
+
+/// Off IBM i, runs the command with a `system` utility, for testing.
+#[cfg(not(target_os = "aix"))]
+fn cl(command: &str, _job: Job) -> Result<bool, String> {
+    std::process::Command::new("system")
         .arg(command)
         .status()
         .map(|status| status.success())
@@ -157,6 +207,7 @@ mod tests {
             ]),
             Ok(Args {
                 target: "/t".into(),
+                curlib: None,
                 events: Some(Events {
                     member: "/e".into(),
                     depfile: "d/x.d".into()
@@ -167,6 +218,13 @@ mod tests {
         assert_eq!(
             parse(&["--target", "/t", "--", "CRTPGM"]).unwrap().events,
             None
+        );
+        assert_eq!(
+            parse(&["--target", "/t", "--curlib", "L", "--", "CRTPGM"])
+                .unwrap()
+                .curlib
+                .as_deref(),
+            Some("L")
         );
         assert!(parse(&["--target", "/t", "--events", "/e", "--", "X"]).is_err());
         assert!(parse(&["--target", "/t"]).is_err());

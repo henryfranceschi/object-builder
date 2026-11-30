@@ -105,7 +105,14 @@ rule bind
 fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     let output = step.object.path();
     let description = format!("{} {}", step.command.command.name, step.object);
-    let mut args = format!("--target {}", shell_quote(&output));
+    // The target's library is the current one while it is built, so the
+    // command finds objects it names without a library, such as the files a
+    // program uses, in it.
+    let mut args = format!(
+        "--target {} --curlib {}",
+        shell_quote(&output),
+        shell_quote(&step.object.lib)
+    );
     let mut inputs = Vec::new();
     if let Some(source) = &step.source {
         inputs.push(source.to_string_lossy().into_owned());
@@ -233,7 +240,7 @@ mod tests {
                  build /QSYS.LIB/PW$$LIB.LIB/MAIN.MODULE: compile /proj/src/main.rpgle\n  \
                    description = CRTRPGMOD PW$$LIB/MAIN\n  \
                    depfile = deps/PW$$LIB/MAIN.MODULE.d\n  \
-                   args = --target '/QSYS.LIB/PW$$LIB.LIB/MAIN.MODULE' \
+                   args = --target '/QSYS.LIB/PW$$LIB.LIB/MAIN.MODULE' --curlib 'PW$$LIB' \
                  --events '/QSYS.LIB/PW$$LIB.LIB/EVFEVENT.FILE/MAIN.MBR' \
                  --depfile 'deps/PW$$LIB/MAIN.MODULE.d' \
                  -- 'CRTRPGMOD MODULE(PW$$LIB/MAIN) SRCSTMF('\\''/proj/src/main.rpgle'\\'') \
@@ -241,7 +248,7 @@ mod tests {
                  \n\
                  build /QSYS.LIB/PW$$LIB.LIB/MAIN.PGM: bind /QSYS.LIB/PW$$LIB.LIB/MAIN.MODULE\n  \
                    description = CRTPGM PW$$LIB/MAIN\n  \
-                   args = --target '/QSYS.LIB/PW$$LIB.LIB/MAIN.PGM' \
+                   args = --target '/QSYS.LIB/PW$$LIB.LIB/MAIN.PGM' --curlib 'PW$$LIB' \
                  -- 'CRTPGM PGM(PW$$LIB/MAIN) MODULE(PW$$LIB/MAIN) TEXT('\\''it'\\'''\\''s \
                  $$5'\\'')'\n"
             )
