@@ -239,7 +239,7 @@ impl<'a> Lowering<'a> {
         let step = match &target.definition {
             Definition::Mod(module) => {
                 let command = module.language.command();
-                let source = self.dir(target.scope).join(&*module.source);
+                let source = self.resolve(target.scope, &module.source);
                 let mut params = match module.language {
                     Language::Sqlrpgle => vec![
                         param("OBJ", object.qualified()),
@@ -304,7 +304,7 @@ impl<'a> Lowering<'a> {
                 let source = program
                     .binder_source
                     .as_ref()
-                    .map(|path| self.dir(target.scope).join(&**path));
+                    .map(|path| self.resolve(target.scope, path));
                 if target.kind() == TargetKind::Srvpgm {
                     match &source {
                         Some(source) => {
@@ -333,6 +333,14 @@ impl<'a> Lowering<'a> {
     /// The directory of the build file of `scope`.
     fn dir(&self, scope: ScopeId) -> PathBuf {
         self.source_dir.join(&self.build.scope(scope).dir)
+    }
+
+    /// `path`, as given in the build file of `scope`, resolved against that
+    /// file's directory, without `.` components so the same directory is
+    /// always written the same way. `..` is kept, since removing it could
+    /// change which directory a symbolic link leads to.
+    fn resolve(&self, scope: ScopeId, path: &str) -> PathBuf {
+        self.dir(scope).join(path).components().collect()
     }
 
     /// The object `target` creates, in its own library or the default one.
@@ -377,9 +385,8 @@ impl<'a> Lowering<'a> {
         });
         let mut dirs: Vec<PathBuf> = Vec::new();
         for (id, given) in std::iter::once((scope, own)).chain(defaults) {
-            let base = self.dir(id);
             for dir in given {
-                let dir = base.join(&**dir);
+                let dir = self.resolve(id, dir);
                 if !dirs.contains(&dir) {
                     dirs.push(dir);
                 }
@@ -516,7 +523,7 @@ mod tests {
         assert_eq!(
             commands(
                 r#"defaults(lib = "l", include_dirs = ["inc", "/shared/inc"]);
-                   mod("a", "a.rpgle", include_dirs = ["/shared/inc", "a/inc"]);
+                   mod("a", "./a.rpgle", include_dirs = ["/shared/inc", "a/inc", "./inc/."]);
                    pgm("p", "p.sqlrpgle", "q.cblle", include_dirs = ["p/inc"]);
                    mod("c", "c.c");"#
             ),
