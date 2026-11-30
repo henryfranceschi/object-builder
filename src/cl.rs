@@ -135,6 +135,10 @@ pub struct Command {
     /// Whether the command takes include directories (INCDIR), which the
     /// build sets from `include_dirs`.
     pub include_dirs: bool,
+    /// Whether the command is a precompiler whose COMPILEOPT parameter is
+    /// passed on to the compiler, in which case the build adds the include
+    /// directories to it as `INCDIR(...)`, rather than to its own INCDIR.
+    pub compileopt_include_dirs: bool,
 }
 
 impl Command {
@@ -154,6 +158,21 @@ impl Command {
                 "*NOEVENTF is not allowed, because the build reads the *EVENTF \
                         output to find included files",
             );
+        }
+        if self.compileopt_include_dirs && param == "COMPILEOPT" {
+            match value {
+                ClValue::Raw(raw) if raw.eq_ignore_ascii_case("*NONE") => {}
+                ClValue::Raw(_) | ClValue::List(_) => {
+                    return Err("COMPILEOPT must be *NONE or quoted(...)");
+                }
+                ClValue::Quoted(text) if text.to_ascii_uppercase().contains("INCDIR") => {
+                    return Err(
+                        "INCDIR can't be given in COMPILEOPT: the build adds the module's \
+                         include directories to it",
+                    );
+                }
+                ClValue::Quoted(_) => {}
+            }
         }
         Ok(())
     }
@@ -184,6 +203,7 @@ const fn compiler(name: &'static str, include_dirs: bool) -> Command {
         },
         compiles: true,
         include_dirs,
+        compileopt_include_dirs: false,
     }
 }
 
@@ -202,10 +222,12 @@ pub static CRTSQLRPGI: Command = Command {
         ("SRCSTMF", SOURCE),
         ("SRCFILE", STREAM_FILES),
         ("SRCMBR", STREAM_FILES),
-        ("INCDIR", INCLUDE_DIRS),
     ],
     compiles: true,
-    include_dirs: true,
+    // INCDIR is only for SQL includes, and is left to options; the include
+    // directories go to the compiler, in COMPILEOPT.
+    include_dirs: false,
+    compileopt_include_dirs: true,
 };
 
 const MODULES: &str = "the modules come from the program's sources";
@@ -220,6 +242,7 @@ pub static CRTPGM: Command = Command {
     ],
     compiles: false,
     include_dirs: false,
+    compileopt_include_dirs: false,
 };
 
 const BINDER_SOURCE: &str = "binder source is given with `binder_source`, as an IFS stream file";
@@ -244,6 +267,7 @@ pub static CRTSRVPGM: Command = Command {
     ],
     compiles: false,
     include_dirs: false,
+    compileopt_include_dirs: false,
 };
 
 /// A source language, which decides how a source is compiled into a module.
@@ -370,6 +394,14 @@ mod tests {
         let option = ClValue::List(vec![raw("*SRCSTMT"), raw("*noEventF")]);
         assert!(CRTRPGMOD.check("OPTION", &option).is_err());
         assert!(CRTRPGMOD.check("OPTION", &raw("*EVENTF")).is_ok());
+        let incdir = ClValue::Quoted("TGTCCSID(1147) incdir('x')".into());
+        assert!(CRTSQLRPGI.check("COMPILEOPT", &incdir).is_err());
+        assert!(
+            CRTSQLRPGI
+                .check("COMPILEOPT", &raw("TGTCCSID(1147)"))
+                .is_err()
+        );
+        assert!(CRTSQLRPGI.check("COMPILEOPT", &raw("*none")).is_ok());
         // CRTPGM's OPTION has no events file.
         assert!(CRTPGM.check("OPTION", &option).is_ok());
     }

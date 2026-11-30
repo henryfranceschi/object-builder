@@ -248,13 +248,19 @@ impl<'a> Lowering<'a> {
                     _ => vec![param("MODULE", object.qualified())],
                 };
                 params.push(param("SRCSTMF", self.path(&source)));
-                if command.include_dirs {
-                    let dirs = self.include_dirs(target.scope, &module.include_dirs);
-                    if !dirs.is_empty() {
-                        params.push(param("INCDIR", ClValue::List(dirs)));
-                    }
+                let dirs = if command.include_dirs || command.compileopt_include_dirs {
+                    self.include_dirs(target.scope, &module.include_dirs)
+                } else {
+                    Vec::new()
+                };
+                if command.include_dirs && !dirs.is_empty() {
+                    params.push(param("INCDIR", ClValue::List(dirs.clone())));
                 }
-                params.extend(self.options(target.scope, command, &module.options));
+                let mut options = self.options(target.scope, command, &module.options);
+                if command.compileopt_include_dirs && !dirs.is_empty() {
+                    add_compileopt_incdir(&mut options, &dirs);
+                }
+                params.append(&mut options);
                 Step {
                     events: Some(Member {
                         lib: object.lib.clone(),
@@ -422,6 +428,26 @@ impl<'a> Lowering<'a> {
     }
 }
 
+/// Adds `INCDIR(...)` to the COMPILEOPT of a precompiler, which it passes
+/// on to the compiler. The precompiler's own INCDIR, for SQL includes, is
+/// left to options. The options keep their order by name.
+fn add_compileopt_incdir(options: &mut Vec<(Rc<str>, ClValue)>, dirs: &[ClValue]) {
+    let incdir = format!("INCDIR({})", ClValue::List(dirs.to_vec()));
+    let compileopt = match options.iter().position(|(p, _)| &**p == "COMPILEOPT") {
+        Some(i) => &mut options[i].1,
+        None => {
+            let i = options.partition_point(|(p, _)| &**p < "COMPILEOPT");
+            options.insert(i, param("COMPILEOPT", raw("*NONE")));
+            &mut options[i].1
+        }
+    };
+    *compileopt = match compileopt {
+        ClValue::Quoted(given) => ClValue::Quoted(format!("{given} {incdir}").into()),
+        // *NONE, as options only allow quoted strings otherwise.
+        _ => ClValue::Quoted(incdir.into()),
+    };
+}
+
 /// An OPTION value with `*EVENTF` added, unless it is already there.
 fn with_eventf(option: Option<ClValue>) -> ClValue {
     let eventf = raw("*EVENTF");
@@ -519,6 +545,26 @@ mod tests {
     }
 
     #[test]
+    fn compileopt_include_dirs() {
+        assert_eq!(
+            commands(
+                r#"defaults(lib = "l", sqlrpgle = {"compileopt": quoted("TGTCCSID(1147)")});
+                   mod("a", "a.sqlrpgle", include_dirs = ["inc"]);
+                   mod("b", "b.sqlrpgle", include_dirs = ["inc"], options = {"compileopt": "*none", "incdir": quoted("/sql/inc")});
+                   mod("c", "c.sqlrpgle");"#
+            ),
+            [
+                "CRTSQLRPGI OBJ(L/A) OBJTYPE(*MODULE) SRCSTMF('/home/me/proj/a.sqlrpgle') \
+                 COMPILEOPT('TGTCCSID(1147) INCDIR(''/home/me/proj/inc'')') OPTION(*EVENTF)",
+                "CRTSQLRPGI OBJ(L/B) OBJTYPE(*MODULE) SRCSTMF('/home/me/proj/b.sqlrpgle') \
+                 COMPILEOPT('INCDIR(''/home/me/proj/inc'')') INCDIR('/sql/inc') OPTION(*EVENTF)",
+                "CRTSQLRPGI OBJ(L/C) OBJTYPE(*MODULE) SRCSTMF('/home/me/proj/c.sqlrpgle') \
+                 COMPILEOPT('TGTCCSID(1147)') OPTION(*EVENTF)",
+            ]
+        );
+    }
+
+    #[test]
     fn include_dirs() {
         assert_eq!(
             commands(
@@ -531,7 +577,8 @@ mod tests {
                 "CRTRPGMOD MODULE(L/A) SRCSTMF('/home/me/proj/a.rpgle') \
                  INCDIR('/shared/inc' '/home/me/proj/a/inc' '/home/me/proj/inc') OPTION(*EVENTF)",
                 "CRTSQLRPGI OBJ(L/P) OBJTYPE(*MODULE) SRCSTMF('/home/me/proj/p.sqlrpgle') \
-                 INCDIR('/home/me/proj/p/inc' '/home/me/proj/inc' '/shared/inc') OPTION(*EVENTF)",
+                 COMPILEOPT('INCDIR(''/home/me/proj/p/inc'' ''/home/me/proj/inc'' ''/shared/inc'')') \
+                 OPTION(*EVENTF)",
                 "CRTCBLMOD MODULE(L/Q) SRCSTMF('/home/me/proj/q.cblle') OPTION(*EVENTF)",
                 "CRTPGM PGM(L/P) MODULE(L/P L/Q)",
                 "CRTCMOD MODULE(L/C) SRCSTMF('/home/me/proj/c.c') \
