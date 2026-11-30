@@ -53,11 +53,23 @@ pub fn files(events: &str) -> Result<Vec<String>, ParseError> {
             continue;
         }
         let path = member_path(name).unwrap_or_else(|| name.to_owned());
+        // Compilers also name their own copies in QTEMP, as `QTEMP/F(M)` or
+        // by path, without marking them temporary, and nothing in QTEMP
+        // outlives the job anyway.
+        if is_in_qtemp(&path) {
+            continue;
+        }
         if !files.contains(&path) {
             files.push(path);
         }
     }
     Ok(files)
+}
+
+fn is_in_qtemp(path: &str) -> bool {
+    const QTEMP: &str = "/QSYS.LIB/QTEMP.LIB/";
+    path.get(..QTEMP.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(QTEMP))
 }
 
 /// The file name and temporary flag of a `FILEID` record, after its type.
@@ -150,6 +162,9 @@ FILEEND    0      001 000120
 PROCESSOR  0 000 1
 FILEID     0      001 000000 025 QTEMP/QSQLTEMP1(MAIN_RPG) 20261128093001 1
 FILEEND    0      001 000300
+PROCESSOR  0 000 1
+FILEID     0 999 000000 022 QTEMP/QCLTEMPSRC(MAIN) 20261130212848 0
+FILEID     0 001 000000 043 /QSYS.LIB/QTEMP.LIB/QSQLTEMP1.FILE/MAIN.MBR 20261130213503 0
 ";
 
     #[test]
