@@ -222,7 +222,7 @@ pub static CRTPGM: Command = Command {
     include_dirs: false,
 };
 
-const BINDER_SOURCE: &str = "binder source is managed by the build";
+const BINDER_SOURCE: &str = "binder source is given with `binder_source`, as an IFS stream file";
 
 pub static CRTSRVPGM: Command = Command {
     name: "CRTSRVPGM",
@@ -236,6 +236,11 @@ pub static CRTSRVPGM: Command = Command {
         ("SRCSTMF", BINDER_SOURCE),
         ("SRCFILE", BINDER_SOURCE),
         ("SRCMBR", BINDER_SOURCE),
+        (
+            "EXPORT",
+            "exports come from `binder_source` if it is given (EXPORT(*SRCFILE)), and are \
+             otherwise everything (EXPORT(*ALL))",
+        ),
     ],
     compiles: false,
     include_dirs: false,

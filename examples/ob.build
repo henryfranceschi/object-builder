@@ -25,6 +25,8 @@ pw_srv = srvpgm(
     "pw_srv1.rpgle",
     "pw_srv2.rpgle",
     "pw_srv3.rpgle",
+    # The exports, and so the signature. Without this, everything is exported.
+    binder_source = "pw_srv.bnd",
     # CL parameters: plain strings are written as is, quoted() makes a
     # character string, and arrays are lists.
     options = {"alwupd": "*yes", "alwlibupd": "*yes", "text": quoted("main phl service program")},

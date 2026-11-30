@@ -43,7 +43,8 @@ pub struct Group {
 pub struct Step {
     pub object: Object,
     pub command: Invocation,
-    /// The source stream file the command compiles, if it compiles one.
+    /// The source stream file the command reads, if any: the source a
+    /// module is compiled from, or a service program's binder source.
     pub source: Option<PathBuf>,
     /// The steps (indices into [`Graph::steps`]) whose objects this one uses.
     pub inputs: Vec<usize>,
@@ -300,17 +301,24 @@ impl<'a> Lowering<'a> {
                     let srvpgms = srvpgms.into_iter().map(|s| ClValue::List(vec![s]));
                     params.push(param("BNDSRVPGM", ClValue::List(srvpgms.collect())));
                 }
-                let mut options = self.options(target.scope, command, &program.options);
-                // Without binder source, which isn't supported yet, a service
-                // program can only export everything.
-                if command == &cl::CRTSRVPGM && !options.iter().any(|(p, _)| &**p == "EXPORT") {
-                    params.push(param("EXPORT", raw("*ALL")));
+                let source = program
+                    .binder_source
+                    .as_ref()
+                    .map(|path| self.dir(target.scope).join(&**path));
+                if target.kind() == TargetKind::Srvpgm {
+                    match &source {
+                        Some(source) => {
+                            params.push(param("EXPORT", raw("*SRCFILE")));
+                            params.push(param("SRCSTMF", self.path(source)));
+                        }
+                        None => params.push(param("EXPORT", raw("*ALL"))),
+                    }
                 }
-                params.append(&mut options);
+                params.extend(self.options(target.scope, command, &program.options));
                 Step {
                     object,
                     command: Invocation { command, params },
-                    source: None,
+                    source,
                     inputs,
                     events: None,
                     span: target.span,
@@ -491,14 +499,14 @@ mod tests {
             commands(
                 r#"mod("a", "/abs/a.c", lib = "l", options = {"option": ["*show", "*eventf"]});
                    pgm("p", "p.clle", lib = "l", options = {"option": "*dupproc"});
-                   srvpgm("s", "s.rpgle", lib = "l", options = {"export": "*srcfile"});"#
+                   srvpgm("s", "s.rpgle", lib = "l", options = {"option": "*dupproc"});"#
             ),
             [
                 "CRTCMOD MODULE(L/A) SRCSTMF('/abs/a.c') OPTION(*show *eventf)",
                 "CRTCLMOD MODULE(L/P) SRCSTMF('/home/me/proj/p.clle') OPTION(*EVENTF)",
                 "CRTPGM PGM(L/P) MODULE(L/P) OPTION(*dupproc)",
                 "CRTRPGMOD MODULE(L/S) SRCSTMF('/home/me/proj/s.rpgle') OPTION(*EVENTF)",
-                "CRTSRVPGM SRVPGM(L/S) MODULE(L/S) EXPORT(*srcfile)",
+                "CRTSRVPGM SRVPGM(L/S) MODULE(L/S) EXPORT(*ALL) OPTION(*dupproc)",
             ]
         );
     }
@@ -547,6 +555,37 @@ mod tests {
         );
         assert_eq!(graph.steps[3].inputs, [2, 1]);
         assert_eq!(graph.steps[5].inputs, [4, 3, 1]);
+    }
+
+    #[test]
+    fn binder_source() {
+        let files: HashMap<&str, &str> = HashMap::from([(
+            "/home/me/proj/pw/ob.build",
+            r#"srvpgm("s", "s.rpgle", lib = "l", binder_source = "src/s.bnd");"#,
+        )]);
+        let parsed = parse(r#"subdir("pw");"#);
+        let mut interpreter = Interpreter::new(std::io::sink())
+            .root("/home/me/proj")
+            .read_with(move |path| {
+                let text = files
+                    .get(path.to_str().unwrap())
+                    .ok_or(std::io::ErrorKind::NotFound);
+                Ok(text?.to_string())
+            });
+        interpreter.run(&parsed.ast).unwrap();
+        let graph = lower(interpreter.build(), Path::new("/home/me/proj")).unwrap();
+        let srvpgm = &graph.steps[1];
+        // Resolved against the directory of the build file that gave it.
+        assert_eq!(
+            srvpgm.command.to_string(),
+            "CRTSRVPGM SRVPGM(L/S) MODULE(L/S) EXPORT(*SRCFILE) \
+             SRCSTMF('/home/me/proj/pw/src/s.bnd')"
+        );
+        assert_eq!(
+            srvpgm.source.as_deref(),
+            Some(Path::new("/home/me/proj/pw/src/s.bnd"))
+        );
+        assert_eq!(srvpgm.events, None);
     }
 
     #[test]

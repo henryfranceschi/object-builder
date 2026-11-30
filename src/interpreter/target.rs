@@ -86,6 +86,9 @@ pub struct Program {
     pub bind: Vec<Rc<Target>>,
     /// Parameters for CRTPGM or CRTSRVPGM.
     pub options: Options,
+    /// The path of the binder source stream file giving a service program's
+    /// exports, as given. Always `None` for a pgm.
+    pub binder_source: Option<Rc<str>>,
 }
 
 impl Target {
@@ -265,8 +268,16 @@ const LANGUAGE_OPTIONS: [Field; 6] = [
 
 pub const MOD_KEYWORDS: &[Field] = &[LIB, INCLUDE_DIRS, Field::optional("options", OPTIONS)];
 
-pub const PROGRAM_KEYWORDS: &[Field] =
+pub const PGM_KEYWORDS: &[Field] =
     &with_language_options::<4, 10>([LIB, INCLUDE_DIRS, BIND, Field::optional("options", OPTIONS)]);
+
+pub const SRVPGM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
+    LIB,
+    INCLUDE_DIRS,
+    BIND,
+    Field::optional("options", OPTIONS),
+    Field::optional("binder_source", STR),
+]);
 
 pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<4, 10>([
     LIB,
@@ -327,8 +338,11 @@ pub fn define_pgm(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeErr
     define_program(ctx, args, TargetKind::Pgm)
 }
 
-/// `srvpgm(name, sources..., lib =, include_dirs =, bind =, options =, rpgle =, ...)`:
+/// `srvpgm(name, sources..., lib =, include_dirs =, bind =, binder_source =, options =, rpgle =, ...)`:
 /// a service program, with sources and binding as for `pgm`.
+///
+/// `binder_source` is the path of a binder source stream file listing the
+/// exports; without it, everything is exported.
 pub fn define_srvpgm(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_program(ctx, args, TargetKind::Srvpgm)
 }
@@ -390,10 +404,12 @@ fn define_program(
     }
 
     let bind = args.keyword("bind").map_or(Ok(Vec::new()), srvpgms)?;
+    let binder_source = args.keyword("binder_source").map(path).transpose()?;
     let program = Program {
         modules,
         bind,
         options,
+        binder_source,
     };
     let definition = match kind {
         TargetKind::Pgm => Definition::Pgm(program),
@@ -518,11 +534,20 @@ fn paths(arg: &Spanned<Value>) -> Result<Vec<Rc<str>>, RuntimeError> {
     };
     items
         .iter()
-        .map(|item| match string(item) {
-            path if path.is_empty() => Err(invalid(arg.span, "a path can't be empty".to_owned())),
-            path => Ok(path.clone()),
-        })
+        .map(|item| nonempty_path(item, arg.span))
         .collect()
+}
+
+/// A path, which must not be empty.
+fn path(arg: &Spanned<Value>) -> Result<Rc<str>, RuntimeError> {
+    nonempty_path(&arg.node, arg.span)
+}
+
+fn nonempty_path(value: &Value, span: Span) -> Result<Rc<str>, RuntimeError> {
+    match string(value) {
+        path if path.is_empty() => Err(invalid(span, "a path can't be empty".to_owned())),
+        path => Ok(path.clone()),
+    }
 }
 
 /// An array of srvpgm targets, none given twice.
@@ -882,6 +907,25 @@ mod tests {
              directory"
         );
         assert_eq!(
+            error(r#"pgm("p", "p.rpgle", binder_source = "p.bnd");"#),
+            "`pgm` has no keyword argument `binder_source`"
+        );
+        assert_eq!(
+            error(r#"srvpgm("s", "s.rpgle", binder_source = "");"#),
+            "a path can't be empty"
+        );
+        assert_eq!(
+            error(r#"srvpgm("s", "s.rpgle", options = {"export": "*all"});"#),
+            "the CRTSRVPGM parameter `EXPORT` can't be set in options: exports come from \
+             `binder_source` if it is given (EXPORT(*SRCFILE)), and are otherwise everything \
+             (EXPORT(*ALL))"
+        );
+        assert_eq!(
+            error(r#"defaults(srvpgm = {"srcstmf": quoted("x.bnd")});"#),
+            "the CRTSRVPGM parameter `SRCSTMF` can't be set in options: binder source is \
+             given with `binder_source`, as an IFS stream file"
+        );
+        assert_eq!(
             error(r#"defaults(include_dirs = [""]);"#),
             "a path can't be empty"
         );
@@ -913,7 +957,8 @@ mod tests {
         for (field, language) in LANGUAGE_OPTIONS.iter().zip(Language::ALL) {
             assert_eq!(field.name, language.name());
         }
-        assert_eq!(PROGRAM_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
+        assert_eq!(PGM_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
+        assert_eq!(SRVPGM_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
         assert_eq!(DEFAULTS_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
     }
 }
