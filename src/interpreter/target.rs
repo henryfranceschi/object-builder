@@ -343,6 +343,10 @@ pub fn define_module(ctx: &mut Context<'_>, args: Args) -> Result<Value, Runtime
 /// library, with the program's include directories and its options for the
 /// source's language. Modules in `bind` are bound by copy after those, and
 /// service programs by reference.
+///
+/// The order given is kept, as the binder depends on it: the entry procedure
+/// comes from the first module that has one (`ENTMOD(*FIRST)`), and imports
+/// are resolved in the order of the modules, then the service programs.
 pub fn define_program(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_bound(ctx, args, TargetKind::Program)
 }

@@ -611,6 +611,26 @@ mod tests {
         assert_eq!(graph.steps[5].inputs, [4, 3, 1]);
     }
 
+    /// The binder takes the entry procedure from the first module that has
+    /// one and resolves imports in the order of MODULE then BNDSRVPGM, so the
+    /// order given must be kept: sources, then the modules in `bind`, with
+    /// service programs in the order they're given among them.
+    #[test]
+    fn binding_keeps_the_order_given() {
+        let commands = commands(
+            r#"defaults(library = "l");
+               y = module("y", "y.rpgle");
+               a = module("a", "a.rpgle");
+               s2 = service_program("s2", "s2.rpgle");
+               s1 = service_program("s1", "s1.rpgle");
+               program("p", "z.rpgle", ["m.rpgle", "b.rpgle"], bind = [y, s2, a, s1]);"#,
+        );
+        assert_eq!(
+            commands.last().unwrap(),
+            "CRTPGM PGM(L/P) MODULE(L/Z L/M L/B L/Y L/A) BNDSRVPGM((L/S2) (L/S1))"
+        );
+    }
+
     #[test]
     fn binder_source() {
         let files: HashMap<&str, &str> = HashMap::from([(
