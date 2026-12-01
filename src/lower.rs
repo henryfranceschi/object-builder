@@ -297,6 +297,10 @@ impl<'a> Lowering<'a> {
                 let Some(srvpgms) = objects(&program.service_programs) else {
                     return;
                 };
+                let entry_module = program.entry_module.as_ref().map(|entry| {
+                    let i = program.modules.iter().position(|m| Rc::ptr_eq(m, entry));
+                    modules[i.expect("the entry module is one of the program's")].clone()
+                });
                 let mut params = vec![
                     param(name_param, object.qualified()),
                     param("MODULE", ClValue::List(modules)),
@@ -306,6 +310,9 @@ impl<'a> Lowering<'a> {
                     // could also give its activation.
                     let srvpgms = srvpgms.into_iter().map(|s| ClValue::List(vec![s]));
                     params.push(param("BNDSRVPGM", ClValue::List(srvpgms.collect())));
+                }
+                if let Some(entry_module) = entry_module {
+                    params.push(param("ENTMOD", entry_module));
                 }
                 let source = program
                     .binder_source
@@ -628,6 +635,29 @@ mod tests {
         assert_eq!(
             commands.last().unwrap(),
             "CRTPGM PGM(L/P) MODULE(L/Z L/M L/B L/Y L/A) BNDSRVPGM((L/S2) (L/S1))"
+        );
+    }
+
+    #[test]
+    fn entry_module() {
+        let commands = commands(
+            r#"defaults(library = "l");
+               m = module("m", "m.rpgle");
+               program("p1", "a.rpgle", "./src/b.rpgle", bind = [m], entry_module = "src//b.rpgle");
+               program("p2", "c.rpgle", bind = [m], entry_module = m);
+               program("p3", "d.rpgle");"#,
+        );
+        let programs: Vec<_> = commands
+            .iter()
+            .filter(|c| c.starts_with("CRTPGM"))
+            .collect();
+        assert_eq!(
+            programs,
+            [
+                "CRTPGM PGM(L/P1) MODULE(L/A L/B L/M) ENTMOD(L/B)",
+                "CRTPGM PGM(L/P2) MODULE(L/C L/M) ENTMOD(L/M)",
+                "CRTPGM PGM(L/P3) MODULE(L/D)",
+            ]
         );
     }
 

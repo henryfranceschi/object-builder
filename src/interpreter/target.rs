@@ -85,6 +85,10 @@ pub struct Program {
     pub modules: Vec<Rc<Target>>,
     /// Service program targets in `bind`, in the order given.
     pub service_programs: Vec<Rc<Target>>,
+    /// The module whose program entry procedure starts the program, one of
+    /// `modules`, or `None` for the first that has one. Always `None` for a
+    /// service program.
+    pub entry_module: Option<Rc<Target>>,
     /// Parameters for CRTPGM or CRTSRVPGM.
     pub options: Options,
     /// The path of the binder source stream file giving a service program's
@@ -271,11 +275,15 @@ const LANGUAGE_OPTIONS: [Field; 6] = [
 
 pub const MODULE_KEYWORDS: &[Field] = &[LIBRARY, INCLUDE_DIRS, Field::optional("options", OPTIONS)];
 
-pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<4, 10>([
+pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
     LIBRARY,
     INCLUDE_DIRS,
     BIND,
     Field::optional("options", OPTIONS),
+    Field::optional(
+        "entry_module",
+        Schema::Union(&[STR, Schema::Target(TargetKind::Module)]),
+    ),
 ]);
 
 pub const SERVICE_PROGRAM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
@@ -347,6 +355,9 @@ pub fn define_module(ctx: &mut Context<'_>, args: Args) -> Result<Value, Runtime
 /// The order given is kept, as the binder depends on it: the entry procedure
 /// comes from the first module that has one (`ENTMOD(*FIRST)`), and imports
 /// are resolved in the order of the modules, then the service programs.
+///
+/// `entry_module` picks the module whose entry procedure starts the program
+/// instead: one of the sources, by its path as given, or a module in `bind`.
 pub fn define_program(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_bound(ctx, args, TargetKind::Program)
 }
@@ -383,8 +394,11 @@ fn define_bound(
         value => vec![(value, arg.span)],
     });
     let mut modules: Vec<Rc<Target>> = Vec::new();
+    // The path each source was given as, by its module's position.
+    let mut paths = Vec::new();
     for (source, span) in sources {
         let path = string(source);
+        paths.push(path);
         let language = language(path, span)?;
         let module = Module {
             source: path.clone(),
@@ -411,10 +425,15 @@ fn define_bound(
         ));
     }
 
+    let entry_module = args
+        .keyword("entry_module")
+        .map(|arg| entry_module(arg, &paths, &modules))
+        .transpose()?;
     let binder_source = args.keyword("binder_source").map(path).transpose()?;
     let program = Program {
         modules,
         service_programs,
+        entry_module,
         options,
         binder_source,
     };
@@ -587,6 +606,48 @@ fn bound(
         targets.push(target.clone());
     }
     Ok(())
+}
+
+/// The module `entry_module` names: the one compiled from a source, given as
+/// one of `paths` (see [`same_path`]), or a module target, which must be one
+/// of `modules`.
+fn entry_module(
+    arg: &Spanned<Value>,
+    paths: &[&Rc<str>],
+    modules: &[Rc<Target>],
+) -> Result<Rc<Target>, RuntimeError> {
+    match &arg.node {
+        Value::Str(path) => match paths.iter().position(|p| same_path(p, path)) {
+            Some(i) => Ok(modules[i].clone()),
+            None => Err(invalid(
+                arg.span,
+                format!("`{path}` is not one of the program's sources"),
+            )),
+        },
+        Value::Target(module) if modules.iter().any(|m| Rc::ptr_eq(m, module)) => {
+            Ok(module.clone())
+        }
+        Value::Target(module) => Err(invalid(
+            arg.span,
+            format!("{module} is not bound to the program: add it to `bind`"),
+        )),
+        other => unreachable!(
+            "the signature allows a string or module target, found {}",
+            other.ty()
+        ),
+    }
+}
+
+/// Whether two paths given in the same build file name the same file, the
+/// way lowering resolves them: `.` components are ignored, and `..` is kept,
+/// since removing it could change which directory a symbolic link leads to.
+fn same_path(a: &str, b: &str) -> bool {
+    let components = |path| {
+        Path::new(path)
+            .components()
+            .filter(|c| *c != std::path::Component::CurDir)
+    };
+    components(a).eq(components(b))
 }
 
 /// The name of the module made from a source given to a program: its file
@@ -879,6 +940,23 @@ mod tests {
         assert_eq!(
             error(r#"s = service_program("s", "s.rpgle"); defaults(bind = [s]);"#),
             "`defaults` has no keyword argument `bind`"
+        );
+        assert_eq!(
+            error(r#"program("p", "a/../b.rpgle", entry_module = "b.rpgle");"#),
+            "`b.rpgle` is not one of the program's sources"
+        );
+        assert_eq!(
+            error(r#"m = module("m", "m.rpgle"); program("p", "a.rpgle", entry_module = m);"#),
+            "module M is not bound to the program: add it to `bind`"
+        );
+        assert_eq!(
+            error(r#"service_program("s", "s.rpgle", entry_module = "s.rpgle");"#),
+            "`service_program` has no keyword argument `entry_module`"
+        );
+        assert_eq!(
+            error(r#"defaults(program = {"entmod": "*first"});"#),
+            "the CRTPGM parameter `ENTMOD` can't be set in options: \
+             the entry module is given with `entry_module`"
         );
         assert_eq!(
             error(r#"program("p", 1);"#),

@@ -239,6 +239,7 @@ pub static CRTPGM: Command = Command {
         ("PGM", "the program's name and library come from the target"),
         ("MODULE", MODULES),
         ("BNDSRVPGM", BINDING),
+        ("ENTMOD", "the entry module is given with `entry_module`"),
     ],
     compiles: false,
     include_dirs: false,
