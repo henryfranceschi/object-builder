@@ -83,7 +83,7 @@ impl From<TargetKind> for ObjectType {
     fn from(kind: TargetKind) -> Self {
         match kind {
             TargetKind::Module => ObjectType::Module,
-            TargetKind::Program => ObjectType::Program,
+            TargetKind::Program | TargetKind::BoundProgram => ObjectType::Program,
             TargetKind::ServiceProgram => ObjectType::ServiceProgram,
         }
     }
@@ -237,15 +237,21 @@ impl<'a> Lowering<'a> {
         self.defined.insert(object.clone(), target.span);
 
         let step = match &target.definition {
-            Definition::Module(module) => {
-                let command = module.language.command();
+            Definition::Module(module) | Definition::BoundProgram(module) => {
+                // A bound program takes the defaults for its language's
+                // modules, as its command takes the same parameters.
+                let defaults = module.language.command();
+                let (command, name_param, objtype) = match target.kind() {
+                    TargetKind::Module => (defaults, "MODULE", "*MODULE"),
+                    _ => (module.language.bound_command(), "PGM", "*PGM"),
+                };
                 let source = self.resolve(target.scope, &module.source);
                 let mut params = match module.language {
                     Language::Sqlrpgle => vec![
                         param("OBJ", object.qualified()),
-                        param("OBJTYPE", raw("*MODULE")),
+                        param("OBJTYPE", raw(objtype)),
                     ],
-                    _ => vec![param("MODULE", object.qualified())],
+                    _ => vec![param(name_param, object.qualified())],
                 };
                 params.push(param("SRCSTMF", self.path(&source)));
                 let dirs = if command.include_dirs || command.compileopt_include_dirs {
@@ -256,7 +262,7 @@ impl<'a> Lowering<'a> {
                 if command.include_dirs && !dirs.is_empty() {
                     params.push(param("INCDIR", ClValue::List(dirs.clone())));
                 }
-                let mut options = self.options(target.scope, command, &module.options);
+                let mut options = self.options(target.scope, defaults, command, &module.options);
                 if command.compileopt_include_dirs && !dirs.is_empty() {
                     add_compileopt_incdir(&mut options, &dirs);
                 }
@@ -327,7 +333,7 @@ impl<'a> Lowering<'a> {
                         None => params.push(param("EXPORT", raw("*ALL"))),
                     }
                 }
-                params.extend(self.options(target.scope, command, &program.options));
+                params.extend(self.options(target.scope, command, command, &program.options));
                 Step {
                     object,
                     command: Invocation { command, params },
@@ -411,9 +417,15 @@ impl<'a> Lowering<'a> {
     /// The parameters for `command` from the defaults of each build file
     /// from the root inwards, then a target's `options`, each overriding the
     /// ones before, plus `*EVENTF` if the command compiles.
+    ///
+    /// The defaults are those set for `defaults_of`, which may be another
+    /// command taking the same parameters, as a bound program takes its
+    /// language's defaults for modules. Those `command` doesn't take are left
+    /// out.
     fn options(
         &self,
         scope: ScopeId,
+        defaults_of: &Command,
         command: &Command,
         options: &Options,
     ) -> Vec<(Rc<str>, ClValue)> {
@@ -421,12 +433,18 @@ impl<'a> Lowering<'a> {
         let defaults = chain
             .iter()
             .rev()
-            .filter_map(|(_, scope)| scope.defaults.options.get(command.name))
+            .filter_map(|(_, scope)| scope.defaults.options.get(defaults_of.name))
             .map(|defaults| &defaults.node);
         let mut merged = Options::new();
-        for options in defaults.chain([options]) {
-            merged.extend(options.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for defaults in defaults {
+            merged.extend(
+                defaults
+                    .iter()
+                    .filter(|(param, _)| command.reserved(param).is_none())
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
         }
+        merged.extend(options.iter().map(|(k, v)| (k.clone(), v.clone())));
         if command.compiles {
             let option = merged.remove("OPTION");
             merged.insert("OPTION".into(), with_eventf(option));
@@ -586,7 +604,8 @@ mod tests {
                 "CRTSQLRPGI OBJ(L/P) OBJTYPE(*MODULE) SRCSTMF('/home/me/proj/p.sqlrpgle') \
                  COMPILEOPT('INCDIR(''/home/me/proj/p/inc'' ''/home/me/proj/inc'' ''/shared/inc'')') \
                  OPTION(*EVENTF)",
-                "CRTCBLMOD MODULE(L/Q) SRCSTMF('/home/me/proj/q.cblle') OPTION(*EVENTF)",
+                "CRTCBLMOD MODULE(L/Q) SRCSTMF('/home/me/proj/q.cblle') \
+                 INCDIR('/home/me/proj/p/inc' '/home/me/proj/inc' '/shared/inc') OPTION(*EVENTF)",
                 "CRTPGM PGM(L/P) MODULE(L/P L/Q)",
                 "CRTCMOD MODULE(L/C) SRCSTMF('/home/me/proj/c.c') \
                  INCDIR('/home/me/proj/inc' '/shared/inc') OPTION(*EVENTF)",
@@ -658,6 +677,41 @@ mod tests {
                 "CRTPGM PGM(L/P2) MODULE(L/C L/M) ENTMOD(L/M)",
                 "CRTPGM PGM(L/P3) MODULE(L/D)",
             ]
+        );
+    }
+
+    #[test]
+    fn bound_program() {
+        let graph = lower_src(
+            r#"defaults(library = "l", include_dirs = ["inc"],
+                        rpgle = {"dbgview": "*source", "tgtrls": "V7R4M0"},
+                        c = {"ppgenopt": "*none", "dbgview": "*all"},
+                        sqlrpgle = {"cvtccsid": "*job"},
+                        program = {"actgrp": "*new"});
+               bound_program("r", "r.rpgle", options = {"dftactgrp": "*no", "tgtrls": "*current"});
+               bound_program("s", "s.pgm.sqlrpgle");
+               bound_program("c", "c.c");"#,
+        )
+        .unwrap();
+        let commands: Vec<_> = graph.steps.iter().map(|s| s.command.to_string()).collect();
+        // The language's defaults apply, except those the command doesn't
+        // take (PPGENOPT); the program defaults don't.
+        assert_eq!(
+            commands,
+            [
+                "CRTBNDRPG PGM(L/R) SRCSTMF('/home/me/proj/r.rpgle') INCDIR('/home/me/proj/inc') \
+                 DBGVIEW(*source) DFTACTGRP(*no) OPTION(*EVENTF) TGTRLS(*current)",
+                "CRTSQLRPGI OBJ(L/S) OBJTYPE(*PGM) SRCSTMF('/home/me/proj/s.pgm.sqlrpgle') \
+                 COMPILEOPT('INCDIR(''/home/me/proj/inc'')') CVTCCSID(*job) OPTION(*EVENTF)",
+                "CRTBNDC PGM(L/C) SRCSTMF('/home/me/proj/c.c') INCDIR('/home/me/proj/inc') \
+                 DBGVIEW(*all) OPTION(*EVENTF)",
+            ]
+        );
+        let r = &graph.steps[0];
+        assert_eq!(r.object.path(), "/QSYS.LIB/L.LIB/R.PGM");
+        assert_eq!(
+            r.events.as_ref().map(Member::path).as_deref(),
+            Some("/QSYS.LIB/L.LIB/EVFEVENT.FILE/R.MBR")
         );
     }
 

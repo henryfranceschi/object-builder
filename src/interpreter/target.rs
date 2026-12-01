@@ -25,6 +25,7 @@ pub enum TargetKind {
     Module,
     Program,
     ServiceProgram,
+    BoundProgram,
 }
 
 impl TargetKind {
@@ -33,6 +34,16 @@ impl TargetKind {
             TargetKind::Module => "module",
             TargetKind::Program => "program",
             TargetKind::ServiceProgram => "service_program",
+            TargetKind::BoundProgram => "bound_program",
+        }
+    }
+
+    /// The kind, with those that create the same type of object merged, to
+    /// tell whether two targets would create the same object.
+    const fn object_kind(self) -> Self {
+        match self {
+            TargetKind::BoundProgram => TargetKind::Program,
+            kind => kind,
         }
     }
 }
@@ -64,6 +75,9 @@ pub enum Definition {
     Module(Module),
     Program(Program),
     ServiceProgram(Program),
+    /// A program compiled from one source, with the language's command for
+    /// programs.
+    BoundProgram(Module),
 }
 
 #[derive(Debug)]
@@ -102,6 +116,7 @@ impl Target {
             Definition::Module(_) => TargetKind::Module,
             Definition::Program(_) => TargetKind::Program,
             Definition::ServiceProgram(_) => TargetKind::ServiceProgram,
+            Definition::BoundProgram(_) => TargetKind::BoundProgram,
         }
     }
 }
@@ -167,7 +182,8 @@ pub struct Scope {
     pub defaults: Defaults,
 }
 
-/// What makes a target distinct: its kind, name and library.
+/// What makes a target distinct: the type of object it creates (see
+/// [`TargetKind::object_kind`]), its name and library.
 type TargetKey = (TargetKind, Rc<str>, Option<Rc<str>>);
 
 /// The defaults one build file sets, each with the span of the keyword that
@@ -218,10 +234,14 @@ impl Build {
     /// A target without a library can't be compared with one whose library
     /// is the default library, so lowering has to check those again.
     fn define(&mut self, target: Target) -> Result<Rc<Target>, RuntimeError> {
-        let key = (target.kind(), target.name.clone(), target.lib.clone());
+        let key = (
+            target.kind().object_kind(),
+            target.name.clone(),
+            target.lib.clone(),
+        );
         if let Some(&first) = self.defined.get(&key) {
             return Err(RuntimeError::DuplicateTarget {
-                kind: key.0,
+                kind: target.kind(),
                 name: key.1,
                 lib: key.2,
                 span: target.span,
@@ -275,6 +295,8 @@ const LANGUAGE_OPTIONS: [Field; 6] = [
 
 pub const MODULE_KEYWORDS: &[Field] = &[LIBRARY, INCLUDE_DIRS, Field::optional("options", OPTIONS)];
 
+pub const BOUND_PROGRAM_KEYWORDS: &[Field] = MODULE_KEYWORDS;
+
 pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
     LIBRARY,
     INCLUDE_DIRS,
@@ -321,22 +343,62 @@ const fn with_language_options<const N: usize, const M: usize>(fields: [Field; N
 /// `module(name, source, library =, include_dirs =, options =)`: a module compiled from a source
 /// file, in the language its extension names.
 pub fn define_module(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    define_compiled(ctx, args, TargetKind::Module)
+}
+
+/// `bound_program(name, source, library =, include_dirs =, options =)`: a
+/// program compiled from one source file in a single step, with CRTBNDRPG,
+/// CRTSQLRPGI OBJTYPE(*PGM), CRTBNDCL and so on, rather than bound from
+/// modules by CRTPGM.
+///
+/// Prefer `program`, even for one source: it can bind service programs and
+/// set any ILE activation group with its options. This is for what CRTPGM
+/// can't do, mainly a program created with DFTACTGRP(*YES), which runs in
+/// the default activation group.
+///
+/// Unlike CRTPGM, these commands take the source's control options into
+/// account, such as RPG's DFTACTGRP, ACTGRP and BNDDIR. They can't bind
+/// service programs directly, only through binding directories, so there is
+/// no `bind`.
+///
+/// `options` are for that command. The defaults for the source's language
+/// apply, as these commands take the parameters of the module commands,
+/// except for a few of C's and C++'s, which are left out. The `program`
+/// defaults don't, as they are for CRTPGM.
+pub fn define_bound_program(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    define_compiled(ctx, args, TargetKind::BoundProgram)
+}
+
+/// Defines a module or a bound program: an object compiled from one source.
+fn define_compiled(
+    ctx: &mut Context<'_>,
+    args: Args,
+    kind: TargetKind,
+) -> Result<Value, RuntimeError> {
     let name = object_name(&args.positional[0])?;
     let lib = library(&args)?;
     let source = &args.positional[1];
     let path = string(&source.node);
     let language = language(path, source.span)?;
-    let options = keyword_options(&args, "options", language.command())?;
+    let command = match kind {
+        TargetKind::Module => language.command(),
+        _ => language.bound_command(),
+    };
+    let options = keyword_options(&args, "options", command)?;
     let module = Module {
         source: path.clone(),
         language,
         options,
         include_dirs: include_dirs(&args)?,
     };
+    let definition = match kind {
+        TargetKind::Module => Definition::Module(module),
+        _ => Definition::BoundProgram(module),
+    };
     let target = ctx.build.define(Target {
         name,
         lib,
-        definition: Definition::Module(module),
+        definition,
         scope: ctx.scope,
         span: args.span,
     })?;
@@ -957,6 +1019,25 @@ mod tests {
             error(r#"defaults(program = {"entmod": "*first"});"#),
             "the CRTPGM parameter `ENTMOD` can't be set in options: \
              the entry module is given with `entry_module`"
+        );
+        assert_eq!(
+            error(r#"bound_program("c", "c.c", options = {"ppgenopt": "*none"});"#),
+            "the CRTBNDC parameter `PPGENOPT` can't be set in options: \
+             it is only on the command that compiles a module"
+        );
+        assert_eq!(
+            error(r#"bound_program("r", "r.rpgle", options = {"pgm": "x"});"#),
+            "the CRTBNDRPG parameter `PGM` can't be set in options: \
+             the program's name and library come from the target"
+        );
+        assert_eq!(
+            error(r#"program("p", "a.rpgle"); bound_program("p", "b.rpgle");"#),
+            "bound_program `P` is already defined"
+        );
+        assert_eq!(
+            error(r#"b = bound_program("b", "b.rpgle"); program("p", "p.rpgle", bind = [b]);"#),
+            "`program` expects `bind[0]` to be module target or service_program target, \
+             found bound_program target"
         );
         assert_eq!(
             error(r#"program("p", 1);"#),

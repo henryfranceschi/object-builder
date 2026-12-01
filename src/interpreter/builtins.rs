@@ -330,6 +330,9 @@ pub static FUNCTIONS: &[Builtin] = &[
         .params(&[Field::required("name", STR)])
         .rest(Field::optional("sources", target::SOURCES))
         .keywords(target::SERVICE_PROGRAM_KEYWORDS),
+    Builtin::new("bound_program", target::define_bound_program)
+        .params(&[Field::required("name", STR), Field::required("source", STR)])
+        .keywords(target::BOUND_PROGRAM_KEYWORDS),
     Builtin::new("defaults", target::defaults).keywords(target::DEFAULTS_KEYWORDS),
     Builtin::intrinsic("subdir", Intrinsic::Subdir)
         .params(&[Field::required("dir", STR)])

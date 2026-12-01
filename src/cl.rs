@@ -211,14 +211,13 @@ pub static CRTRPGMOD: Command = compiler("CRTRPGMOD", true);
 pub static CRTCLMOD: Command = compiler("CRTCLMOD", true);
 pub static CRTCMOD: Command = compiler("CRTCMOD", true);
 pub static CRTCPPMOD: Command = compiler("CRTCPPMOD", true);
-// TODO: check whether CRTCBLMOD takes INCDIR on the releases we target.
-pub static CRTCBLMOD: Command = compiler("CRTCBLMOD", false);
+pub static CRTCBLMOD: Command = compiler("CRTCBLMOD", true);
 
 pub static CRTSQLRPGI: Command = Command {
     name: "CRTSQLRPGI",
     reserved: &[
         ("OBJ", MODULE_NAME),
-        ("OBJTYPE", "SQL sources are always compiled to modules"),
+        ("OBJTYPE", "the object type comes from the target"),
         ("SRCSTMF", SOURCE),
         ("SRCFILE", STREAM_FILES),
         ("SRCMBR", STREAM_FILES),
@@ -230,13 +229,89 @@ pub static CRTSQLRPGI: Command = Command {
     compileopt_include_dirs: true,
 };
 
+const PROGRAM_NAME: &str = "the program's name and library come from the target";
+
+/// Parameters of the commands that compile a program from one source.
+macro_rules! bound_reserved {
+    ($($extra:expr),* $(,)?) => {
+        &[
+            ("PGM", PROGRAM_NAME),
+            ("SRCSTMF", SOURCE),
+            ("SRCFILE", STREAM_FILES),
+            ("SRCMBR", STREAM_FILES),
+            ("INCDIR", INCLUDE_DIRS),
+            $($extra),*
+        ]
+    };
+}
+
+/// Why a parameter of a C or C++ module command can't be given to the
+/// command that compiles a program: it doesn't have it. These are skipped in
+/// the language's defaults, which apply to both.
+const MODULE_ONLY: &str = "it is only on the command that compiles a module";
+
+const fn bound_compiler(
+    name: &'static str,
+    reserved: &'static [(&'static str, &'static str)],
+) -> Command {
+    Command {
+        name,
+        reserved,
+        compiles: true,
+        include_dirs: true,
+        compileopt_include_dirs: false,
+    }
+}
+
+pub static CRTBNDRPG: Command = bound_compiler("CRTBNDRPG", bound_reserved!());
+pub static CRTBNDCL: Command = bound_compiler("CRTBNDCL", bound_reserved!());
+pub static CRTBNDCBL: Command = bound_compiler("CRTBNDCBL", bound_reserved!());
+pub static CRTBNDC: Command = bound_compiler(
+    "CRTBNDC",
+    bound_reserved!(
+        ("MODCRTOPT", MODULE_ONLY),
+        ("PPGENOPT", MODULE_ONLY),
+        ("PPSRCFILE", MODULE_ONLY),
+        ("PPSRCMBR", MODULE_ONLY),
+        ("PPSRCSTMF", MODULE_ONLY),
+    ),
+);
+pub static CRTBNDCPP: Command = bound_compiler(
+    "CRTBNDCPP",
+    bound_reserved!(
+        ("MODCRTOPT", MODULE_ONLY),
+        ("PPGENOPT", MODULE_ONLY),
+        ("PPSRCFILE", MODULE_ONLY),
+        ("PPSRCMBR", MODULE_ONLY),
+        ("PPSRCSTMF", MODULE_ONLY),
+        ("TMPLREG", MODULE_ONLY),
+        ("WEAKTMPL", MODULE_ONLY),
+    ),
+);
+
+/// CRTSQLRPGI with OBJTYPE(*PGM). It is the same command as for modules, so
+/// the `sqlrpgle` defaults apply to it as they are.
+pub static CRTSQLRPGI_PROGRAM: Command = Command {
+    name: "CRTSQLRPGI",
+    reserved: &[
+        ("OBJ", PROGRAM_NAME),
+        ("OBJTYPE", "the object type comes from the target"),
+        ("SRCSTMF", SOURCE),
+        ("SRCFILE", STREAM_FILES),
+        ("SRCMBR", STREAM_FILES),
+    ],
+    compiles: true,
+    include_dirs: false,
+    compileopt_include_dirs: true,
+};
+
 const MODULES: &str = "the modules come from the program's sources and `bind`";
 const BINDING: &str = "the service programs to bind to are given with `bind`";
 
 pub static CRTPGM: Command = Command {
     name: "CRTPGM",
     reserved: &[
-        ("PGM", "the program's name and library come from the target"),
+        ("PGM", PROGRAM_NAME),
         ("MODULE", MODULES),
         ("BNDSRVPGM", BINDING),
         ("ENTMOD", "the entry module is given with `entry_module`"),
@@ -315,6 +390,20 @@ impl Language {
         Self::ALL
             .into_iter()
             .find(|l| l.name().eq_ignore_ascii_case(extension))
+    }
+
+    /// The command that compiles a source in the language into a program,
+    /// on its own. It takes the module command's parameters, apart from a
+    /// few of C's and C++'s, so the language's defaults apply to it too.
+    pub fn bound_command(self) -> &'static Command {
+        match self {
+            Language::Rpgle => &CRTBNDRPG,
+            Language::Sqlrpgle => &CRTSQLRPGI_PROGRAM,
+            Language::Clle => &CRTBNDCL,
+            Language::C => &CRTBNDC,
+            Language::Cpp => &CRTBNDCPP,
+            Language::Cblle => &CRTBNDCBL,
+        }
     }
 
     /// The command that compiles the language into a module.
