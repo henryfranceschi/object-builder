@@ -221,8 +221,8 @@ mod tests {
     #[test]
     fn build_file() {
         let ninja = generate_src(
-            r#"defaults(lib = "pw$lib");
-               pgm("main", "src/main.rpgle", options = {"text": quoted("it's $5")});"#,
+            r#"defaults(library = "pw$lib");
+               program("main", "src/main.rpgle", options = {"text": quoted("it's $5")});"#,
         )
         .unwrap();
         assert_eq!(
@@ -260,11 +260,13 @@ mod tests {
         let mut interpreter = Interpreter::new(std::io::sink())
             .root("/proj")
             .read_with(|path| match path.to_str() {
-                Some("/proj/pw/ob.build") => Ok(r#"pgm("p", "p.rpgle"); subdir("sub");"#.into()),
-                Some("/proj/pw/sub/ob.build") => Ok(r#"mod("m", "m.c");"#.into()),
+                Some("/proj/pw/ob.build") => {
+                    Ok(r#"program("p", "p.rpgle"); subdir("sub");"#.into())
+                }
+                Some("/proj/pw/sub/ob.build") => Ok(r#"module("m", "m.c");"#.into()),
                 _ => Err(std::io::ErrorKind::NotFound.into()),
             });
-        let parsed = parse(r#"defaults(lib = "l"); subdir("pw"); mod("r", "r.c");"#);
+        let parsed = parse(r#"defaults(library = "l"); subdir("pw"); module("r", "r.c");"#);
         interpreter
             .sources_mut()
             .add(crate::Source::new("ob.build", ""));
@@ -301,8 +303,10 @@ mod tests {
         assert_eq!(path("/a b/c:d$e").unwrap(), "/a$ b/c$:d$$e");
         assert!(value("a\nb").is_err());
         assert!(
-            generate_src(r#"mod("a", "a.c", lib = "l", options = {"text": quoted("a\nb")});"#)
-                .is_err()
+            generate_src(
+                r#"module("a", "a.c", library = "l", options = {"text": quoted("a\nb")});"#
+            )
+            .is_err()
         );
     }
 }

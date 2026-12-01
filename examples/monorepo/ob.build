@@ -2,7 +2,7 @@
 # Run `ob` on this file only: products are included with `subdir`.
 
 defaults(
-    lib = "devlib",
+    library = "devlib",
     # Relative to this file, and searched after a product's own.
     include_dirs = ["shared/QRPGLEINC"],
     rpgle = {"dbgview": "*source", "tgtrls": "V7R4M0"},

@@ -319,17 +319,17 @@ fn unchecked(expected: Type, found: &Value) -> ! {
 pub static FUNCTIONS: &[Builtin] = &[
     Builtin::new("println", println).rest(Field::optional("values", ANY)),
     Builtin::new("quoted", quoted).params(&[Field::required("text", STR)]),
-    Builtin::new("mod", target::define_mod)
+    Builtin::new("module", target::define_module)
         .params(&[Field::required("name", STR), Field::required("source", STR)])
-        .keywords(target::MOD_KEYWORDS),
-    Builtin::new("pgm", target::define_pgm)
+        .keywords(target::MODULE_KEYWORDS),
+    Builtin::new("program", target::define_program)
         .params(&[Field::required("name", STR)])
         .rest(Field::required("sources", target::SOURCES))
-        .keywords(target::PGM_KEYWORDS),
-    Builtin::new("srvpgm", target::define_srvpgm)
+        .keywords(target::PROGRAM_KEYWORDS),
+    Builtin::new("service_program", target::define_service_program)
         .params(&[Field::required("name", STR)])
         .rest(Field::required("sources", target::SOURCES))
-        .keywords(target::SRVPGM_KEYWORDS),
+        .keywords(target::SERVICE_PROGRAM_KEYWORDS),
     Builtin::new("defaults", target::defaults).keywords(target::DEFAULTS_KEYWORDS),
     Builtin::intrinsic("subdir", Intrinsic::Subdir)
         .params(&[Field::required("dir", STR)])

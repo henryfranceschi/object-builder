@@ -59,8 +59,8 @@ pub struct Step {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectType {
     Module,
-    Pgm,
-    Srvpgm,
+    Program,
+    ServiceProgram,
 }
 
 impl ObjectType {
@@ -68,8 +68,8 @@ impl ObjectType {
     pub const fn as_str(self) -> &'static str {
         match self {
             ObjectType::Module => "*MODULE",
-            ObjectType::Pgm => "*PGM",
-            ObjectType::Srvpgm => "*SRVPGM",
+            ObjectType::Program => "*PGM",
+            ObjectType::ServiceProgram => "*SRVPGM",
         }
     }
 
@@ -82,9 +82,9 @@ impl ObjectType {
 impl From<TargetKind> for ObjectType {
     fn from(kind: TargetKind) -> Self {
         match kind {
-            TargetKind::Mod => ObjectType::Module,
-            TargetKind::Pgm => ObjectType::Pgm,
-            TargetKind::Srvpgm => ObjectType::Srvpgm,
+            TargetKind::Module => ObjectType::Module,
+            TargetKind::Program => ObjectType::Program,
+            TargetKind::ServiceProgram => ObjectType::ServiceProgram,
         }
     }
 }
@@ -237,7 +237,7 @@ impl<'a> Lowering<'a> {
         self.defined.insert(object.clone(), target.span);
 
         let step = match &target.definition {
-            Definition::Mod(module) => {
+            Definition::Module(module) => {
                 let command = module.language.command();
                 let source = self.resolve(target.scope, &module.source);
                 let mut params = match module.language {
@@ -274,9 +274,9 @@ impl<'a> Lowering<'a> {
                     span: target.span,
                 }
             }
-            Definition::Pgm(program) | Definition::Srvpgm(program) => {
+            Definition::Program(program) | Definition::ServiceProgram(program) => {
                 let (command, name_param) = match target.kind() {
-                    TargetKind::Pgm => (&cl::CRTPGM, "PGM"),
+                    TargetKind::Program => (&cl::CRTPGM, "PGM"),
                     _ => (&cl::CRTSRVPGM, "SRVPGM"),
                 };
                 // A target can only use targets defined before it, which have
@@ -311,7 +311,7 @@ impl<'a> Lowering<'a> {
                     .binder_source
                     .as_ref()
                     .map(|path| self.resolve(target.scope, path));
-                if target.kind() == TargetKind::Srvpgm {
+                if target.kind() == TargetKind::ServiceProgram {
                     match &source {
                         Some(source) => {
                             params.push(param("EXPORT", raw("*SRCFILE")));
@@ -361,8 +361,8 @@ impl<'a> Lowering<'a> {
             self.errors.push(Diagnostic::error(
                 target.span,
                 format!(
-                    "{} `{}` has no library: give it one with `lib = ...`, or set a \
-                     default with `defaults(lib = ...)`",
+                    "{} `{}` has no library: give it one with `library = ...`, or set a \
+                     default with `defaults(library = ...)`",
                     target.kind(),
                     target.name
                 ),
@@ -492,10 +492,10 @@ mod tests {
     #[test]
     fn program_with_defaults() {
         let graph = lower_src(
-            r#"defaults(lib = "pwlib", rpgle = {"dbgview": "*source", "tgtrls": "V7R4M0"},
-                        srvpgm = {"actgrp": "*caller"});
-               shared = mod("shared", "src/shared.sqlrpgle", lib = "other");
-               srvpgm("srv", "main.rpgle", shared, rpgle = {"dbgview": "*all", "option": "*srcstmt"},
+            r#"defaults(library = "pwlib", rpgle = {"dbgview": "*source", "tgtrls": "V7R4M0"},
+                        service_program = {"actgrp": "*caller"});
+               shared = module("shared", "src/shared.sqlrpgle", library = "other");
+               service_program("srv", "main.rpgle", shared, rpgle = {"dbgview": "*all", "option": "*srcstmt"},
                       options = {"text": quoted("a service program")});"#,
         )
         .unwrap();
@@ -530,9 +530,9 @@ mod tests {
     fn eventf_is_added_once() {
         assert_eq!(
             commands(
-                r#"mod("a", "/abs/a.c", lib = "l", options = {"option": ["*show", "*eventf"]});
-                   pgm("p", "p.clle", lib = "l", options = {"option": "*dupproc"});
-                   srvpgm("s", "s.rpgle", lib = "l", options = {"option": "*dupproc"});"#
+                r#"module("a", "/abs/a.c", library = "l", options = {"option": ["*show", "*eventf"]});
+                   program("p", "p.clle", library = "l", options = {"option": "*dupproc"});
+                   service_program("s", "s.rpgle", library = "l", options = {"option": "*dupproc"});"#
             ),
             [
                 "CRTCMOD MODULE(L/A) SRCSTMF('/abs/a.c') OPTION(*show *eventf)",
@@ -548,10 +548,10 @@ mod tests {
     fn compileopt_include_dirs() {
         assert_eq!(
             commands(
-                r#"defaults(lib = "l", sqlrpgle = {"compileopt": quoted("TGTCCSID(1147)")});
-                   mod("a", "a.sqlrpgle", include_dirs = ["inc"]);
-                   mod("b", "b.sqlrpgle", include_dirs = ["inc"], options = {"compileopt": "*none", "incdir": quoted("/sql/inc")});
-                   mod("c", "c.sqlrpgle");"#
+                r#"defaults(library = "l", sqlrpgle = {"compileopt": quoted("TGTCCSID(1147)")});
+                   module("a", "a.sqlrpgle", include_dirs = ["inc"]);
+                   module("b", "b.sqlrpgle", include_dirs = ["inc"], options = {"compileopt": "*none", "incdir": quoted("/sql/inc")});
+                   module("c", "c.sqlrpgle");"#
             ),
             [
                 "CRTSQLRPGI OBJ(L/A) OBJTYPE(*MODULE) SRCSTMF('/home/me/proj/a.sqlrpgle') \
@@ -568,10 +568,10 @@ mod tests {
     fn include_dirs() {
         assert_eq!(
             commands(
-                r#"defaults(lib = "l", include_dirs = ["inc", "/shared/inc"]);
-                   mod("a", "./a.rpgle", include_dirs = ["/shared/inc", "a/inc", "./inc/."]);
-                   pgm("p", "p.sqlrpgle", "q.cblle", include_dirs = ["p/inc"]);
-                   mod("c", "c.c");"#
+                r#"defaults(library = "l", include_dirs = ["inc", "/shared/inc"]);
+                   module("a", "./a.rpgle", include_dirs = ["/shared/inc", "a/inc", "./inc/."]);
+                   program("p", "p.sqlrpgle", "q.cblle", include_dirs = ["p/inc"]);
+                   module("c", "c.c");"#
             ),
             [
                 "CRTRPGMOD MODULE(L/A) SRCSTMF('/home/me/proj/a.rpgle') \
@@ -590,9 +590,9 @@ mod tests {
     #[test]
     fn binding() {
         let graph = lower_src(
-            r#"core = srvpgm("core", "core.rpgle", lib = "corelib");
-               util = srvpgm("util", "util.rpgle", bind = [core], lib = "l");
-               pgm("p", "p.rpgle", bind = [util, core], lib = "l");"#,
+            r#"core = service_program("core", "core.rpgle", library = "corelib");
+               util = service_program("util", "util.rpgle", bind = [core], library = "l");
+               program("p", "p.rpgle", bind = [util, core], library = "l");"#,
         )
         .unwrap();
         let commands: Vec<_> = graph.steps.iter().map(|s| s.command.to_string()).collect();
@@ -615,7 +615,7 @@ mod tests {
     fn binder_source() {
         let files: HashMap<&str, &str> = HashMap::from([(
             "/home/me/proj/pw/ob.build",
-            r#"srvpgm("s", "s.rpgle", lib = "l", binder_source = "src/s.bnd");"#,
+            r#"service_program("s", "s.rpgle", library = "l", binder_source = "src/s.bnd");"#,
         )]);
         let parsed = parse(r#"subdir("pw");"#);
         let mut interpreter = Interpreter::new(std::io::sink())
@@ -647,20 +647,23 @@ mod tests {
         let files: HashMap<&str, &str> = HashMap::from([
             (
                 "/home/me/proj/pw/ob.build",
-                r#"defaults(lib = "pwlib", include_dirs = ["inc"], rpgle = {"dbgview": "*all"});
-                   mod("a", "src/a.rpgle");
-                   mod("b", "b.rpgle", lib = "x", include_dirs = ["own"],
+                r#"defaults(library = "pwlib", include_dirs = ["inc"], rpgle = {"dbgview": "*all"});
+                   module("a", "src/a.rpgle");
+                   module("b", "b.rpgle", library = "x", include_dirs = ["own"],
                        options = {"tgtrls": "V7R5M0"});
                    subdir("sub");"#,
             ),
-            ("/home/me/proj/pw/sub/ob.build", r#"mod("c", "c.rpgle");"#),
+            (
+                "/home/me/proj/pw/sub/ob.build",
+                r#"module("c", "c.rpgle");"#,
+            ),
         ]);
         let parsed = parse(
             r#"subdir("pw");
                # Set after the subdir call, which doesn't matter.
-               defaults(lib = "root", include_dirs = ["inc"],
+               defaults(library = "root", include_dirs = ["inc"],
                         rpgle = {"tgtrls": "V7R4M0", "dbgview": "*source"});
-               mod("r", "r.rpgle");"#,
+               module("r", "r.rpgle");"#,
         );
         let mut interpreter = Interpreter::new(std::io::sink())
             .root("/home/me/proj")
@@ -707,20 +710,20 @@ mod tests {
     #[test]
     fn errors() {
         assert_eq!(
-            lower_src(r#"mod("a", "a.rpgle"); pgm("p", "p.rpgle");"#).unwrap_err(),
+            lower_src(r#"module("a", "a.rpgle"); program("p", "p.rpgle");"#).unwrap_err(),
             [
-                "mod `A` has no library: give it one with `lib = ...`, or set a default \
-                 with `defaults(lib = ...)`",
-                "mod `P` has no library: give it one with `lib = ...`, or set a default \
-                 with `defaults(lib = ...)`",
-                "pgm `P` has no library: give it one with `lib = ...`, or set a default \
-                 with `defaults(lib = ...)`",
+                "module `A` has no library: give it one with `library = ...`, or set a default \
+                 with `defaults(library = ...)`",
+                "module `P` has no library: give it one with `library = ...`, or set a default \
+                 with `defaults(library = ...)`",
+                "program `P` has no library: give it one with `library = ...`, or set a default \
+                 with `defaults(library = ...)`",
             ]
         );
         assert_eq!(
-            lower_src(r#"defaults(lib = "x"); mod("a", "a.rpgle"); mod("a", "a.c", lib = "X");"#)
+            lower_src(r#"defaults(library = "x"); module("a", "a.rpgle"); module("a", "a.c", library = "X");"#)
                 .unwrap_err(),
-            ["mod `X/A` is already defined (with the default library)"]
+            ["module `X/A` is already defined (with the default library)"]
         );
     }
 }

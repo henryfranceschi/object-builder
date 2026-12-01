@@ -797,11 +797,11 @@ mod tests {
         assert_ne!(diagnostics[0].span.file, Default::default());
         assert_eq!(
             error(
-                r#"subdir("a"); mod("m", "m.c");"#,
-                &[("a/ob.build", r#"mod("m", "n.c");"#)]
+                r#"subdir("a"); module("m", "m.c");"#,
+                &[("a/ob.build", r#"module("m", "n.c");"#)]
             )
             .to_string(),
-            "mod `M` is already defined"
+            "module `M` is already defined"
         );
     }
 

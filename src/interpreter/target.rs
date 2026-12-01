@@ -22,17 +22,17 @@ use crate::source::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetKind {
-    Mod,
-    Pgm,
-    Srvpgm,
+    Module,
+    Program,
+    ServiceProgram,
 }
 
 impl TargetKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            TargetKind::Mod => "mod",
-            TargetKind::Pgm => "pgm",
-            TargetKind::Srvpgm => "srvpgm",
+            TargetKind::Module => "module",
+            TargetKind::Program => "program",
+            TargetKind::ServiceProgram => "service_program",
         }
     }
 }
@@ -61,9 +61,9 @@ pub struct Target {
 
 #[derive(Debug)]
 pub enum Definition {
-    Mod(Module),
-    Pgm(Program),
-    Srvpgm(Program),
+    Module(Module),
+    Program(Program),
+    ServiceProgram(Program),
 }
 
 #[derive(Debug)]
@@ -80,28 +80,28 @@ pub struct Module {
 
 #[derive(Debug)]
 pub struct Program {
-    /// Mod targets, in the order given.
+    /// Module targets, in the order given.
     pub modules: Vec<Rc<Target>>,
-    /// Srvpgm targets the program binds to, in the order given.
+    /// Service program targets the program binds to, in the order given.
     pub bind: Vec<Rc<Target>>,
     /// Parameters for CRTPGM or CRTSRVPGM.
     pub options: Options,
     /// The path of the binder source stream file giving a service program's
-    /// exports, as given. Always `None` for a pgm.
+    /// exports, as given. Always `None` for a program.
     pub binder_source: Option<Rc<str>>,
 }
 
 impl Target {
     pub const fn kind(&self) -> TargetKind {
         match self.definition {
-            Definition::Mod(_) => TargetKind::Mod,
-            Definition::Pgm(_) => TargetKind::Pgm,
-            Definition::Srvpgm(_) => TargetKind::Srvpgm,
+            Definition::Module(_) => TargetKind::Module,
+            Definition::Program(_) => TargetKind::Program,
+            Definition::ServiceProgram(_) => TargetKind::ServiceProgram,
         }
     }
 }
 
-/// Displays the kind and qualified name, e.g. `pgm PWLIB/PW_WRKCFG`.
+/// Displays the kind and qualified name, e.g. `program PWLIB/PW_WRKCFG`.
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.lib {
@@ -244,17 +244,20 @@ const OPTION_VALUE: Schema = Schema::Named(
 /// character string, a number in decimal and an array as a list.
 pub const OPTIONS: Schema = Schema::Map(&OPTION_VALUE);
 
-/// The sources of a program: paths of source files and mod targets, which
+/// The sources of a program: paths of source files and module targets, which
 /// may be grouped in arrays.
 pub const SOURCES: Schema = Schema::Union(&[
     STR,
-    Schema::Target(TargetKind::Mod),
-    Schema::Array(&Schema::Union(&[STR, Schema::Target(TargetKind::Mod)])),
+    Schema::Target(TargetKind::Module),
+    Schema::Array(&Schema::Union(&[STR, Schema::Target(TargetKind::Module)])),
 ]);
 
-const LIB: Field = Field::optional("lib", STR);
+const LIBRARY: Field = Field::optional("library", STR);
 const INCLUDE_DIRS: Field = Field::optional("include_dirs", Schema::Array(&STR));
-const BIND: Field = Field::optional("bind", Schema::Array(&Schema::Target(TargetKind::Srvpgm)));
+const BIND: Field = Field::optional(
+    "bind",
+    Schema::Array(&Schema::Target(TargetKind::ServiceProgram)),
+);
 
 /// Options for each language, in the order of [`Language::ALL`].
 const LANGUAGE_OPTIONS: [Field; 6] = [
@@ -266,13 +269,17 @@ const LANGUAGE_OPTIONS: [Field; 6] = [
     Field::optional("cblle", OPTIONS),
 ];
 
-pub const MOD_KEYWORDS: &[Field] = &[LIB, INCLUDE_DIRS, Field::optional("options", OPTIONS)];
+pub const MODULE_KEYWORDS: &[Field] = &[LIBRARY, INCLUDE_DIRS, Field::optional("options", OPTIONS)];
 
-pub const PGM_KEYWORDS: &[Field] =
-    &with_language_options::<4, 10>([LIB, INCLUDE_DIRS, BIND, Field::optional("options", OPTIONS)]);
+pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<4, 10>([
+    LIBRARY,
+    INCLUDE_DIRS,
+    BIND,
+    Field::optional("options", OPTIONS),
+]);
 
-pub const SRVPGM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
-    LIB,
+pub const SERVICE_PROGRAM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
+    LIBRARY,
     INCLUDE_DIRS,
     BIND,
     Field::optional("options", OPTIONS),
@@ -280,17 +287,17 @@ pub const SRVPGM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
 ]);
 
 pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<4, 10>([
-    LIB,
+    LIBRARY,
     INCLUDE_DIRS,
-    Field::optional("pgm", OPTIONS),
-    Field::optional("srvpgm", OPTIONS),
+    Field::optional("program", OPTIONS),
+    Field::optional("service_program", OPTIONS),
 ]);
 
 /// `fields` followed by [`LANGUAGE_OPTIONS`]. `M` must be `N` plus the number
 /// of languages, which is checked at compile time.
 const fn with_language_options<const N: usize, const M: usize>(fields: [Field; N]) -> [Field; M] {
     assert!(M == N + LANGUAGE_OPTIONS.len());
-    let mut all = [LIB; M];
+    let mut all = [LIBRARY; M];
     let mut i = 0;
     while i < M {
         all[i] = if i < N {
@@ -303,11 +310,11 @@ const fn with_language_options<const N: usize, const M: usize>(fields: [Field; N
     all
 }
 
-/// `mod(name, source, lib =, include_dirs =, options =)`: a module compiled from a source
+/// `module(name, source, library =, include_dirs =, options =)`: a module compiled from a source
 /// file, in the language its extension names.
-pub fn define_mod(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+pub fn define_module(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     let name = object_name(&args.positional[0])?;
-    let lib = lib(&args)?;
+    let lib = library(&args)?;
     let source = &args.positional[1];
     let path = string(&source.node);
     let language = language(path, source.span)?;
@@ -321,41 +328,41 @@ pub fn define_mod(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeErr
     let target = ctx.build.define(Target {
         name,
         lib,
-        definition: Definition::Mod(module),
+        definition: Definition::Module(module),
         scope: ctx.scope,
         span: args.span,
     })?;
     Ok(Value::Target(target))
 }
 
-/// `pgm(name, sources..., lib =, include_dirs =, bind =, options =, rpgle =, ...)`:
+/// `program(name, sources..., library =, include_dirs =, bind =, options =, rpgle =, ...)`:
 /// a program bound from modules, and to the service programs in `bind`.
 ///
 /// A source path is shorthand for a module named after the file, in the
 /// program's library, with the program's include directories and its options
 /// for the source's language.
-pub fn define_pgm(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    define_program(ctx, args, TargetKind::Pgm)
+pub fn define_program(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    define_bound(ctx, args, TargetKind::Program)
 }
 
-/// `srvpgm(name, sources..., lib =, include_dirs =, bind =, binder_source =, options =, rpgle =, ...)`:
-/// a service program, with sources and binding as for `pgm`.
+/// `service_program(name, sources..., library =, include_dirs =, bind =, binder_source =, options =, rpgle =, ...)`:
+/// a service program, with sources and binding as for `program`.
 ///
 /// `binder_source` is the path of a binder source stream file listing the
 /// exports; without it, everything is exported.
-pub fn define_srvpgm(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    define_program(ctx, args, TargetKind::Srvpgm)
+pub fn define_service_program(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    define_bound(ctx, args, TargetKind::ServiceProgram)
 }
 
-fn define_program(
+fn define_bound(
     ctx: &mut Context<'_>,
     args: Args,
     kind: TargetKind,
 ) -> Result<Value, RuntimeError> {
     let name = object_name(&args.positional[0])?;
-    let lib = lib(&args)?;
+    let lib = library(&args)?;
     let command = match kind {
-        TargetKind::Pgm => &cl::CRTPGM,
+        TargetKind::Program => &cl::CRTPGM,
         _ => &cl::CRTSRVPGM,
     };
     let options = keyword_options(&args, "options", command)?;
@@ -384,7 +391,7 @@ fn define_program(
                 ctx.build.define(Target {
                     name: module_name(path, span)?,
                     lib: lib.clone(),
-                    definition: Definition::Mod(module),
+                    definition: Definition::Module(module),
                     scope: ctx.scope,
                     span,
                 })?
@@ -403,7 +410,9 @@ fn define_program(
         ));
     }
 
-    let bind = args.keyword("bind").map_or(Ok(Vec::new()), srvpgms)?;
+    let bind = args
+        .keyword("bind")
+        .map_or(Ok(Vec::new()), service_programs)?;
     let binder_source = args.keyword("binder_source").map(path).transpose()?;
     let program = Program {
         modules,
@@ -412,8 +421,8 @@ fn define_program(
         binder_source,
     };
     let definition = match kind {
-        TargetKind::Pgm => Definition::Pgm(program),
-        _ => Definition::Srvpgm(program),
+        TargetKind::Program => Definition::Program(program),
+        _ => Definition::ServiceProgram(program),
     };
     let target = ctx.build.define(Target {
         name,
@@ -425,7 +434,7 @@ fn define_program(
     Ok(Value::Target(target))
 }
 
-/// `defaults(lib =, include_dirs =, pgm =, srvpgm =, rpgle =, ...)`: sets
+/// `defaults(library =, include_dirs =, program =, service_program =, rpgle =, ...)`: sets
 /// defaults for the targets of this build file and the ones it includes: the
 /// library of targets that don't give one, include directories searched
 /// after a module's own, and options for each command, which a target's own
@@ -445,7 +454,7 @@ pub fn defaults(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError
     let defaults = &mut ctx.build.scopes[ctx.scope.0].defaults;
     for (keyword, value) in &args.keywords {
         let first = match keyword.name.as_str() {
-            "lib" => match &defaults.lib {
+            "library" => match &defaults.lib {
                 Some(first) => Some(first.span),
                 None => {
                     let lib = object_name(value)?;
@@ -463,8 +472,8 @@ pub fn defaults(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError
             },
             name => {
                 let command = match name {
-                    "pgm" => &cl::CRTPGM,
-                    "srvpgm" => &cl::CRTSRVPGM,
+                    "program" => &cl::CRTPGM,
+                    "service_program" => &cl::CRTSRVPGM,
                     _ => Language::from_name(name)
                         .expect("the signature allows only language keywords")
                         .command(),
@@ -516,8 +525,8 @@ fn object_name(arg: &Spanned<Value>) -> Result<Rc<str>, RuntimeError> {
     })
 }
 
-fn lib(args: &Args) -> Result<Option<Rc<str>>, RuntimeError> {
-    args.keyword("lib").map(object_name).transpose()
+fn library(args: &Args) -> Result<Option<Rc<str>>, RuntimeError> {
+    args.keyword("library").map(object_name).transpose()
 }
 
 fn include_dirs(args: &Args) -> Result<Vec<Rc<str>>, RuntimeError> {
@@ -550,8 +559,8 @@ fn nonempty_path(value: &Value, span: Span) -> Result<Rc<str>, RuntimeError> {
     }
 }
 
-/// An array of srvpgm targets, none given twice.
-fn srvpgms(arg: &Spanned<Value>) -> Result<Vec<Rc<Target>>, RuntimeError> {
+/// An array of service program targets, none given twice.
+fn service_programs(arg: &Spanned<Value>) -> Result<Vec<Rc<Target>>, RuntimeError> {
     let Value::Array(items) = &arg.node else {
         unreachable!(
             "the signature should guarantee an array, found {}",
@@ -562,7 +571,7 @@ fn srvpgms(arg: &Spanned<Value>) -> Result<Vec<Rc<Target>>, RuntimeError> {
     for item in items.iter() {
         let Value::Target(target) = item else {
             unreachable!(
-                "the signature allows only srvpgm targets, found {}",
+                "the signature allows only service_program targets, found {}",
                 item.ty()
             );
         };
@@ -589,7 +598,7 @@ fn module_name(path: &str, span: Span) -> Result<Rc<str>, RuntimeError> {
             span,
             format!(
                 "`{path}` would compile to a module named `{stem}`, which is not a valid \
-                 object name because {why}; define the module with `mod` to name it"
+                 object name because {why}; define the module with `module` to name it"
             ),
         )
     })
@@ -698,14 +707,14 @@ mod tests {
 
     fn module(target: &Target) -> &Module {
         match &target.definition {
-            Definition::Mod(module) => module,
+            Definition::Module(module) => module,
             _ => panic!("{target} is not a module"),
         }
     }
 
     fn program(target: &Target) -> &Program {
         match &target.definition {
-            Definition::Pgm(program) | Definition::Srvpgm(program) => program,
+            Definition::Program(program) | Definition::ServiceProgram(program) => program,
             _ => panic!("{target} is not a program"),
         }
     }
@@ -718,13 +727,13 @@ mod tests {
     #[test]
     fn mod_target() {
         let build = build(
-            r#"m = mod("pw_srv", "src/pw_srv.RPGLE", lib = "pwlib",
+            r#"m = module("pw_srv", "src/pw_srv.RPGLE", library = "pwlib",
                        options = {"dbgview": "*source", "text": quoted("it's"),
                                   "option": ["*srcstmt", "*nodebugio"], "fixnbr": 1.5});
                println(m, m.type_name());"#,
         );
         let [target] = build.targets() else { panic!() };
-        assert_eq!(target.to_string(), "mod PWLIB/PW_SRV");
+        assert_eq!(target.to_string(), "module PWLIB/PW_SRV");
         let module = module(target);
         assert_eq!(&*module.source, "src/pw_srv.RPGLE");
         assert_eq!(module.language, Language::Rpgle);
@@ -737,14 +746,17 @@ mod tests {
                 "TEXT('it''s')"
             ]
         );
-        assert_eq!(run(r#"println(mod("a", "a.c"));"#).unwrap().1, "<mod A>\n");
+        assert_eq!(
+            run(r#"println(module("a", "a.c"));"#).unwrap().1,
+            "<module A>\n"
+        );
     }
 
     #[test]
     fn program_sources() {
         let build = build(
-            r#"shared = mod("shared", "shared.clle");
-               pgm("main", "main.rpgle", ["util.sqlrpgle", shared], lib = "pwlib",
+            r#"shared = module("shared", "shared.clle");
+               program("main", "main.rpgle", ["util.sqlrpgle", shared], library = "pwlib",
                    options = {"actgrp": "*caller"},
                    rpgle = {"dbgview": "*source"},
                    sqlrpgle = {"commit": "*none"});"#,
@@ -753,10 +765,10 @@ mod tests {
         assert_eq!(
             names,
             [
-                "mod SHARED",
-                "mod PWLIB/MAIN",
-                "mod PWLIB/UTIL",
-                "pgm PWLIB/MAIN"
+                "module SHARED",
+                "module PWLIB/MAIN",
+                "module PWLIB/UTIL",
+                "program PWLIB/MAIN"
             ]
         );
         let program = program(&build.targets()[3]);
@@ -780,8 +792,8 @@ mod tests {
     #[test]
     fn defaults_are_kept_separately() {
         let build = build(
-            r#"pgm("main", "main.rpgle");
-               defaults(lib = "pwlib", rpgle = {"tgtrls": "V7R4M0"}, pgm = {"actgrp": "*new"});"#,
+            r#"program("main", "main.rpgle");
+               defaults(library = "pwlib", rpgle = {"tgtrls": "V7R4M0"}, program = {"actgrp": "*new"});"#,
         );
         let defaults = &build.scope(ScopeId::ROOT).defaults;
         assert_eq!(defaults.lib.as_ref().map(|l| &*l.node), Some("PWLIB"));
@@ -804,124 +816,129 @@ mod tests {
     #[test]
     fn errors() {
         assert_eq!(
-            error(r#"mod("a", "a.txt");"#),
+            error(r#"module("a", "a.txt");"#),
             "can't tell the language of `a.txt` from its extension, which should be one of \
              .rpgle, .sqlrpgle, .clle, .c, .cpp, .cblle"
         );
         assert_eq!(
-            error(r#"mod("toolongname", "a.rpgle");"#),
+            error(r#"module("toolongname", "a.rpgle");"#),
             "`toolongname` is not a valid object name: it is longer than 10 characters"
         );
         assert_eq!(
-            error(r#"pgm("p", "src/my-prog.rpgle");"#),
+            error(r#"program("p", "src/my-prog.rpgle");"#),
             "`src/my-prog.rpgle` would compile to a module named `my-prog`, which is not a valid \
              object name because it may only contain letters, digits, `$`, `#`, `@` and `_`; \
-             define the module with `mod` to name it"
+             define the module with `module` to name it"
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle"); mod("A", "b.rpgle");"#),
-            "mod `A` is already defined"
+            error(r#"module("a", "a.rpgle"); module("A", "b.rpgle");"#),
+            "module `A` is already defined"
         );
         // The same source given to two programs makes two modules of one name.
         assert_eq!(
-            error(r#"pgm("p1", "a.rpgle"); pgm("p2", "a.rpgle");"#),
-            "mod `A` is already defined"
+            error(r#"program("p1", "a.rpgle"); program("p2", "a.rpgle");"#),
+            "module `A` is already defined"
         );
         assert_eq!(
-            error(r#"m = mod("a", "a.rpgle"); pgm("p", m, [m]);"#),
-            "mod A is given more than once"
-        );
-        assert_eq!(error(r#"pgm("p", []);"#), "`pgm` needs at least one source");
-        assert_eq!(
-            error(r#"s = srvpgm("s", "s.rpgle"); pgm("p", "p.rpgle", bind = [s, s]);"#),
-            "srvpgm S is bound more than once"
+            error(r#"m = module("a", "a.rpgle"); program("p", m, [m]);"#),
+            "module A is given more than once"
         );
         assert_eq!(
-            error(r#"pgm("p", "p.rpgle", bind = [mod("m", "m.rpgle")]);"#),
-            "`pgm` expects `bind[0]` to be srvpgm target, found mod target"
+            error(r#"program("p", []);"#),
+            "`program` needs at least one source"
         );
         assert_eq!(
-            error(r#"s = srvpgm("s", "s.rpgle"); defaults(bind = [s]);"#),
+            error(
+                r#"s = service_program("s", "s.rpgle"); program("p", "p.rpgle", bind = [s, s]);"#
+            ),
+            "service_program S is bound more than once"
+        );
+        assert_eq!(
+            error(r#"program("p", "p.rpgle", bind = [module("m", "m.rpgle")]);"#),
+            "`program` expects `bind[0]` to be service_program target, found module target"
+        );
+        assert_eq!(
+            error(r#"s = service_program("s", "s.rpgle"); defaults(bind = [s]);"#),
             "`defaults` has no keyword argument `bind`"
         );
         assert_eq!(
-            error(r#"pgm("p", 1);"#),
-            "`pgm` expects `sources[0]` to be string or mod target or array of \
-             (string or mod target), found number"
+            error(r#"program("p", 1);"#),
+            "`program` expects `sources[0]` to be string or module target or array of \
+             (string or module target), found number"
         );
         assert_eq!(
-            error(r#"pgm("p", "a.rpgle", rpgle = {"module": "x"});"#),
+            error(r#"program("p", "a.rpgle", rpgle = {"module": "x"});"#),
             "the CRTRPGMOD parameter `MODULE` can't be set in options: \
              the module's name and library come from the target"
         );
         assert_eq!(
-            error(r#"srvpgm("s", "a.rpgle", options = {"BndSrvPgm": "x"});"#),
+            error(r#"service_program("s", "a.rpgle", options = {"BndSrvPgm": "x"});"#),
             "the CRTSRVPGM parameter `BNDSRVPGM` can't be set in options: \
              the service programs to bind to are given with `bind`"
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle", options = {"option": ["*srcstmt", "*noeventf"]});"#),
+            error(r#"module("a", "a.rpgle", options = {"option": ["*srcstmt", "*noeventf"]});"#),
             "invalid value for `OPTION`: *NOEVENTF is not allowed, because the build reads the \
              *EVENTF output to find included files"
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle", options = {"text": "my module"});"#),
+            error(r#"module("a", "a.rpgle", options = {"text": "my module"});"#),
             r#"invalid value for `TEXT`: "my module" contains whitespace; use quoted(...) for text, or an array for a list"#
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle", options = {"dbgview": "*all) TEXT(x"});"#),
+            error(r#"module("a", "a.rpgle", options = {"dbgview": "*all) TEXT(x"});"#),
             r#"invalid value for `DBGVIEW`: "*all) TEXT(x" contains whitespace; use quoted(...) for text, or an array for a list"#
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle", options = {"dbgview": "*all)TEXT(x"});"#),
+            error(r#"module("a", "a.rpgle", options = {"dbgview": "*all)TEXT(x"});"#),
             r#"invalid value for `DBGVIEW`: "*all)TEXT(x" has an unmatched `)`"#
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle", options = {"option": []});"#),
+            error(r#"module("a", "a.rpgle", options = {"option": []});"#),
             "invalid value for `OPTION`: a list can't be empty"
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle", options = {"tgtrls": "x", "TGTRLS": "y"});"#),
+            error(r#"module("a", "a.rpgle", options = {"tgtrls": "x", "TGTRLS": "y"});"#),
             "`TGTRLS` is given more than once (parameter names ignore case)"
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle", options = {"dbg_view": "x"});"#),
+            error(r#"module("a", "a.rpgle", options = {"dbg_view": "x"});"#),
             "`dbg_view` is not a CL parameter name: it may only contain letters and digits"
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle", options = {"text": true});"#),
-            r#"`mod` expects `options["text"]` to be option value, found bool"#
+            error(r#"module("a", "a.rpgle", options = {"text": true});"#),
+            r#"`module` expects `options["text"]` to be option value, found bool"#
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle", options = {"option": [[[1]]]});"#),
-            r#"`mod` expects `options["option"][0][0]` to be string or number or quoted, found array"#
+            error(r#"module("a", "a.rpgle", options = {"option": [[[1]]]});"#),
+            r#"`module` expects `options["option"][0][0]` to be string or number or quoted, found array"#
         );
         assert_eq!(
-            error(r#"defaults(lib = "a"); defaults(rpgle = {}, lib = "b");"#),
-            "the default `lib` is already set"
+            error(r#"defaults(library = "a"); defaults(rpgle = {}, library = "b");"#),
+            "the default `library` is already set"
         );
         assert_eq!(
-            error(r#"mod("a", "a.rpgle", options = {"incdir": [quoted("inc")]});"#),
+            error(r#"module("a", "a.rpgle", options = {"incdir": [quoted("inc")]});"#),
             "the CRTRPGMOD parameter `INCDIR` can't be set in options: include directories are \
              given with `include_dirs`, so the build can resolve them against the build file's \
              directory"
         );
         assert_eq!(
-            error(r#"pgm("p", "p.rpgle", binder_source = "p.bnd");"#),
-            "`pgm` has no keyword argument `binder_source`"
+            error(r#"program("p", "p.rpgle", binder_source = "p.bnd");"#),
+            "`program` has no keyword argument `binder_source`"
         );
         assert_eq!(
-            error(r#"srvpgm("s", "s.rpgle", binder_source = "");"#),
+            error(r#"service_program("s", "s.rpgle", binder_source = "");"#),
             "a path can't be empty"
         );
         assert_eq!(
-            error(r#"srvpgm("s", "s.rpgle", options = {"export": "*all"});"#),
+            error(r#"service_program("s", "s.rpgle", options = {"export": "*all"});"#),
             "the CRTSRVPGM parameter `EXPORT` can't be set in options: exports come from \
              `binder_source` if it is given (EXPORT(*SRCFILE)), and are otherwise everything \
              (EXPORT(*ALL))"
         );
         assert_eq!(
-            error(r#"defaults(srvpgm = {"srcstmf": quoted("x.bnd")});"#),
+            error(r#"defaults(service_program = {"srcstmf": quoted("x.bnd")});"#),
             "the CRTSRVPGM parameter `SRCSTMF` can't be set in options: binder source is \
              given with `binder_source`, as an IFS stream file"
         );
@@ -941,14 +958,14 @@ mod tests {
 
     #[test]
     fn duplicate_target_labels_first_definition() {
-        let src = r#"mod("a", "a.rpgle"); mod("a", "a.rpgle");"#;
+        let src = r#"module("a", "a.rpgle"); module("a", "a.rpgle");"#;
         let parsed = parse(src);
         let mut out = Vec::new();
         let err = Interpreter::new(&mut out).run(&parsed.ast).unwrap_err();
         let diagnostic = crate::Diagnostic::from(err);
         assert_eq!(
             diagnostic.labels[0].span,
-            Span::new(Default::default(), 0, 19)
+            Span::new(Default::default(), 0, 22)
         );
     }
 
@@ -957,8 +974,8 @@ mod tests {
         for (field, language) in LANGUAGE_OPTIONS.iter().zip(Language::ALL) {
             assert_eq!(field.name, language.name());
         }
-        assert_eq!(PGM_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
-        assert_eq!(SRVPGM_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
+        assert_eq!(PROGRAM_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
+        assert_eq!(SERVICE_PROGRAM_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
         assert_eq!(DEFAULTS_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
     }
 }

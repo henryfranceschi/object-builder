@@ -168,18 +168,19 @@ mod tests {
     #[test]
     fn label_in_another_file() {
         let mut sources = Sources::new();
-        let root = sources.add(Source::new("ob.build", "mod(\"a\", \"a.c\");\n"));
-        let child = sources.add(Source::new("pw/ob.build", "\n\nmod(\"a\", \"b.c\");\n"));
-        let diagnostic = Diagnostic::error(Span::new(child, 2, 18), "mod `A` is already defined")
-            .with_label(Span::new(root, 0, 16), "first defined here");
+        let root = sources.add(Source::new("ob.build", "module(\"a\", \"a.c\");\n"));
+        let child = sources.add(Source::new("pw/ob.build", "\n\nmodule(\"a\", \"b.c\");\n"));
+        let diagnostic =
+            Diagnostic::error(Span::new(child, 2, 21), "module `A` is already defined")
+                .with_label(Span::new(root, 0, 19), "first defined here");
         assert_eq!(
             diagnostic.display(&sources).to_string(),
-            "pw/ob.build:3:1: error: mod `A` is already defined\n\
-             3 | mod(\"a\", \"b.c\");\n  \
-               | ^~~~~~~~~~~~~~~~\n  \
+            "pw/ob.build:3:1: error: module `A` is already defined\n\
+             3 | module(\"a\", \"b.c\");\n  \
+               | ^~~~~~~~~~~~~~~~~~~\n  \
               --> ob.build:1:1\n\
-             1 | mod(\"a\", \"a.c\");\n  \
-               | ^~~~~~~~~~~~~~~~ first defined here\n"
+             1 | module(\"a\", \"a.c\");\n  \
+               | ^~~~~~~~~~~~~~~~~~~ first defined here\n"
         );
     }
 }

@@ -10,7 +10,7 @@ println(a.type_name());
 # Build-wide defaults. Where this call goes doesn't matter, and a target's own
 # options override these parameter by parameter.
 defaults(
-    lib = "pwlib",
+    library = "pwlib",
     # Searched after a module's own include_dirs; relative paths are relative
     # to this file.
     include_dirs = ["QRPGLEINC"],
@@ -20,7 +20,7 @@ defaults(
 # The main service program, most objects depend on this either directly or
 # transitively. Each source becomes a module named after the file, compiled
 # with the `rpgle` options given here.
-pw_srv = srvpgm(
+pw_srv = service_program(
     "pw_srv",
     "pw_srv1.rpgle",
     "pw_srv2.rpgle",
@@ -38,7 +38,7 @@ names = ["pw_wrkcfg", "pw_wrkmnu"];
 pgms = [];
 for name in names {
     # Each program binds to the main service program.
-    pgms += [pgm(name, name + ".rpgle", bind = [pw_srv], options = {"alwupd": "*yes"})];
+    pgms += [program(name, name + ".rpgle", bind = [pw_srv], options = {"alwupd": "*yes"})];
 }
 println(pw_srv, pgms);
 

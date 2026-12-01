@@ -194,14 +194,14 @@ impl Schema {
     }
 }
 
-/// What a value is, in the terms schemas use: `mod target` rather than just
+/// What a value is, in the terms schemas use: `module target` rather than just
 /// `target`, as schemas can ask for a kind of target.
 fn describe(value: &Value) -> &'static str {
     match (value, value.ty()) {
         (Value::Target(target), _) => match target.kind() {
-            TargetKind::Mod => "mod target",
-            TargetKind::Pgm => "pgm target",
-            TargetKind::Srvpgm => "srvpgm target",
+            TargetKind::Module => "module target",
+            TargetKind::Program => "program target",
+            TargetKind::ServiceProgram => "service_program target",
         },
         (_, ty) => ty.as_str(),
     }
