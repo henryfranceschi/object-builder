@@ -324,11 +324,11 @@ pub static FUNCTIONS: &[Builtin] = &[
         .keywords(target::MODULE_KEYWORDS),
     Builtin::new("program", target::define_program)
         .params(&[Field::required("name", STR)])
-        .rest(Field::required("sources", target::SOURCES))
+        .rest(Field::optional("sources", target::SOURCES))
         .keywords(target::PROGRAM_KEYWORDS),
     Builtin::new("service_program", target::define_service_program)
         .params(&[Field::required("name", STR)])
-        .rest(Field::required("sources", target::SOURCES))
+        .rest(Field::optional("sources", target::SOURCES))
         .keywords(target::SERVICE_PROGRAM_KEYWORDS),
     Builtin::new("defaults", target::defaults).keywords(target::DEFAULTS_KEYWORDS),
     Builtin::intrinsic("subdir", Intrinsic::Subdir)

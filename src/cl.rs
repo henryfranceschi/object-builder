@@ -230,7 +230,7 @@ pub static CRTSQLRPGI: Command = Command {
     compileopt_include_dirs: true,
 };
 
-const MODULES: &str = "the modules come from the program's sources";
+const MODULES: &str = "the modules come from the program's sources and `bind`";
 const BINDING: &str = "the service programs to bind to are given with `bind`";
 
 pub static CRTPGM: Command = Command {

@@ -80,10 +80,11 @@ pub struct Module {
 
 #[derive(Debug)]
 pub struct Program {
-    /// Module targets, in the order given.
+    /// Module targets: those compiled from the sources, then those in `bind`,
+    /// in the order given.
     pub modules: Vec<Rc<Target>>,
-    /// Service program targets the program binds to, in the order given.
-    pub bind: Vec<Rc<Target>>,
+    /// Service program targets in `bind`, in the order given.
+    pub service_programs: Vec<Rc<Target>>,
     /// Parameters for CRTPGM or CRTSRVPGM.
     pub options: Options,
     /// The path of the binder source stream file giving a service program's
@@ -244,19 +245,18 @@ const OPTION_VALUE: Schema = Schema::Named(
 /// character string, a number in decimal and an array as a list.
 pub const OPTIONS: Schema = Schema::Map(&OPTION_VALUE);
 
-/// The sources of a program: paths of source files and module targets, which
-/// may be grouped in arrays.
-pub const SOURCES: Schema = Schema::Union(&[
-    STR,
-    Schema::Target(TargetKind::Module),
-    Schema::Array(&Schema::Union(&[STR, Schema::Target(TargetKind::Module)])),
-]);
+/// The sources of a program: paths of source files, which may be grouped in
+/// arrays.
+pub const SOURCES: Schema = Schema::Union(&[STR, Schema::Array(&STR)]);
 
 const LIBRARY: Field = Field::optional("library", STR);
 const INCLUDE_DIRS: Field = Field::optional("include_dirs", Schema::Array(&STR));
 const BIND: Field = Field::optional(
     "bind",
-    Schema::Array(&Schema::Target(TargetKind::ServiceProgram)),
+    Schema::Array(&Schema::Union(&[
+        Schema::Target(TargetKind::Module),
+        Schema::Target(TargetKind::ServiceProgram),
+    ])),
 );
 
 /// Options for each language, in the order of [`Language::ALL`].
@@ -336,11 +336,13 @@ pub fn define_module(ctx: &mut Context<'_>, args: Args) -> Result<Value, Runtime
 }
 
 /// `program(name, sources..., library =, include_dirs =, bind =, options =, rpgle =, ...)`:
-/// a program bound from modules, and to the service programs in `bind`.
+/// a program bound from the modules compiled from its sources and the modules
+/// and service programs in `bind`.
 ///
-/// A source path is shorthand for a module named after the file, in the
-/// program's library, with the program's include directories and its options
-/// for the source's language.
+/// Each source becomes a module named after the file, in the program's
+/// library, with the program's include directories and its options for the
+/// source's language. Modules in `bind` are bound by copy after those, and
+/// service programs by reference.
 pub fn define_program(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_bound(ctx, args, TargetKind::Program)
 }
@@ -378,45 +380,37 @@ fn define_bound(
     });
     let mut modules: Vec<Rc<Target>> = Vec::new();
     for (source, span) in sources {
-        let module = match source {
-            Value::Target(module) => module.clone(),
-            Value::Str(path) => {
-                let language = language(path, span)?;
-                let module = Module {
-                    source: path.clone(),
-                    language,
-                    options: language_options[&language].clone(),
-                    include_dirs: include_dirs.clone(),
-                };
-                ctx.build.define(Target {
-                    name: module_name(path, span)?,
-                    lib: lib.clone(),
-                    definition: Definition::Module(module),
-                    scope: ctx.scope,
-                    span,
-                })?
-            }
-            other => unreachable!("the signature allows no {} sources", other.ty()),
+        let path = string(source);
+        let language = language(path, span)?;
+        let module = Module {
+            source: path.clone(),
+            language,
+            options: language_options[&language].clone(),
+            include_dirs: include_dirs.clone(),
         };
-        if modules.iter().any(|m| Rc::ptr_eq(m, &module)) {
-            return Err(invalid(span, format!("{module} is given more than once")));
-        }
-        modules.push(module);
+        modules.push(ctx.build.define(Target {
+            name: module_name(path, span)?,
+            lib: lib.clone(),
+            definition: Definition::Module(module),
+            scope: ctx.scope,
+            span,
+        })?);
+    }
+    let mut service_programs = Vec::new();
+    if let Some(bind) = args.keyword("bind") {
+        bound(bind, &mut modules, &mut service_programs)?;
     }
     if modules.is_empty() {
         return Err(invalid(
             args.span,
-            format!("`{kind}` needs at least one source"),
+            format!("`{kind}` needs at least one source or module to bind"),
         ));
     }
 
-    let bind = args
-        .keyword("bind")
-        .map_or(Ok(Vec::new()), service_programs)?;
     let binder_source = args.keyword("binder_source").map(path).transpose()?;
     let program = Program {
         modules,
-        bind,
+        service_programs,
         options,
         binder_source,
     };
@@ -445,8 +439,8 @@ fn define_bound(
 /// are searched first, and its options override the includer's parameter by
 /// parameter.
 ///
-/// There is no default for `bind`: binding to a service program makes a
-/// dependency, which should be visible where the target is defined.
+/// There is no default for `bind`: binding to a module or service program
+/// makes a dependency, which should be visible where the target is defined.
 ///
 /// Each default can only be set once in a file, so that where the call is
 /// doesn't matter.
@@ -559,31 +553,36 @@ fn nonempty_path(value: &Value, span: Span) -> Result<Rc<str>, RuntimeError> {
     }
 }
 
-/// An array of service program targets, none given twice.
-fn service_programs(arg: &Spanned<Value>) -> Result<Vec<Rc<Target>>, RuntimeError> {
-    let Value::Array(items) = &arg.node else {
+/// Adds the targets in `bind` to `modules` or `service_programs`, by kind,
+/// rejecting any given twice.
+fn bound(
+    bind: &Spanned<Value>,
+    modules: &mut Vec<Rc<Target>>,
+    service_programs: &mut Vec<Rc<Target>>,
+) -> Result<(), RuntimeError> {
+    let Value::Array(items) = &bind.node else {
         unreachable!(
             "the signature should guarantee an array, found {}",
-            arg.node.ty()
+            bind.node.ty()
         );
     };
-    let mut targets: Vec<Rc<Target>> = Vec::new();
     for item in items.iter() {
         let Value::Target(target) = item else {
-            unreachable!(
-                "the signature allows only service_program targets, found {}",
-                item.ty()
-            );
+            unreachable!("the signature allows only targets, found {}", item.ty());
+        };
+        let targets = match target.kind() {
+            TargetKind::Module => &mut *modules,
+            _ => &mut *service_programs,
         };
         if targets.iter().any(|t| Rc::ptr_eq(t, target)) {
             return Err(invalid(
-                arg.span,
+                bind.span,
                 format!("{target} is bound more than once"),
             ));
         }
         targets.push(target.clone());
     }
-    Ok(targets)
+    Ok(())
 }
 
 /// The name of the module made from a source given to a program: its file
@@ -756,7 +755,7 @@ mod tests {
     fn program_sources() {
         let build = build(
             r#"shared = module("shared", "shared.clle");
-               program("main", "main.rpgle", ["util.sqlrpgle", shared], library = "pwlib",
+               program("main", "main.rpgle", ["util.sqlrpgle"], bind = [shared], library = "pwlib",
                    options = {"actgrp": "*caller"},
                    rpgle = {"dbgview": "*source"},
                    sqlrpgle = {"commit": "*none"});"#,
@@ -787,6 +786,22 @@ mod tests {
         );
         assert!(module(&program.modules[2]).options.is_empty());
         assert!(Rc::ptr_eq(&program.modules[2], &build.targets()[0]));
+    }
+
+    #[test]
+    fn bind_sorts_targets_by_kind() {
+        let build = build(
+            r#"a = module("a", "a.rpgle");
+               s = service_program("s", "s.rpgle");
+               b = module("b", "b.rpgle");
+               program("p", bind = [a, s, b]);"#,
+        );
+        let program = program(build.targets().last().unwrap());
+        let names = |targets: &[Rc<Target>]| -> Vec<String> {
+            targets.iter().map(|t| t.name.to_string()).collect()
+        };
+        assert_eq!(names(&program.modules), ["A", "B"]);
+        assert_eq!(names(&program.service_programs), ["S"]);
     }
 
     #[test]
@@ -840,12 +855,12 @@ mod tests {
             "module `A` is already defined"
         );
         assert_eq!(
-            error(r#"m = module("a", "a.rpgle"); program("p", m, [m]);"#),
-            "module A is given more than once"
+            error(r#"m = module("a", "a.rpgle"); program("p", "p.rpgle", bind = [m, m]);"#),
+            "module A is bound more than once"
         );
         assert_eq!(
             error(r#"program("p", []);"#),
-            "`program` needs at least one source"
+            "`program` needs at least one source or module to bind"
         );
         assert_eq!(
             error(
@@ -854,8 +869,8 @@ mod tests {
             "service_program S is bound more than once"
         );
         assert_eq!(
-            error(r#"program("p", "p.rpgle", bind = [module("m", "m.rpgle")]);"#),
-            "`program` expects `bind[0]` to be service_program target, found module target"
+            error(r#"program("p", module("m", "m.rpgle"));"#),
+            "`program` expects `sources[0]` to be string or array of string, found module target"
         );
         assert_eq!(
             error(r#"s = service_program("s", "s.rpgle"); defaults(bind = [s]);"#),
@@ -863,8 +878,7 @@ mod tests {
         );
         assert_eq!(
             error(r#"program("p", 1);"#),
-            "`program` expects `sources[0]` to be string or module target or array of \
-             (string or module target), found number"
+            "`program` expects `sources[0]` to be string or array of string, found number"
         );
         assert_eq!(
             error(r#"program("p", "a.rpgle", rpgle = {"module": "x"});"#),

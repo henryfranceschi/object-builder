@@ -294,7 +294,7 @@ impl<'a> Lowering<'a> {
                 let Some(modules) = objects(&program.modules) else {
                     return;
                 };
-                let Some(srvpgms) = objects(&program.bind) else {
+                let Some(srvpgms) = objects(&program.service_programs) else {
                     return;
                 };
                 let mut params = vec![
@@ -495,7 +495,7 @@ mod tests {
             r#"defaults(library = "pwlib", rpgle = {"dbgview": "*source", "tgtrls": "V7R4M0"},
                         service_program = {"actgrp": "*caller"});
                shared = module("shared", "src/shared.sqlrpgle", library = "other");
-               service_program("srv", "main.rpgle", shared, rpgle = {"dbgview": "*all", "option": "*srcstmt"},
+               service_program("srv", "main.rpgle", bind = [shared], rpgle = {"dbgview": "*all", "option": "*srcstmt"},
                       options = {"text": quoted("a service program")});"#,
         )
         .unwrap();
