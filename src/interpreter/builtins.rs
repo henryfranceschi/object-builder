@@ -333,6 +333,15 @@ pub static FUNCTIONS: &[Builtin] = &[
     Builtin::new("bound_program", target::define_bound_program)
         .params(&[Field::required("name", STR), Field::required("source", STR)])
         .keywords(target::BOUND_PROGRAM_KEYWORDS),
+    Builtin::new("external_module", target::define_external_module)
+        .params(&[Field::required("name", STR)])
+        .keywords(target::EXTERNAL_KEYWORDS),
+    Builtin::new(
+        "external_service_program",
+        target::define_external_service_program,
+    )
+    .params(&[Field::required("name", STR)])
+    .keywords(target::EXTERNAL_KEYWORDS),
     Builtin::new("defaults", target::defaults).keywords(target::DEFAULTS_KEYWORDS),
     Builtin::intrinsic("subdir", Intrinsic::Subdir)
         .params(&[Field::required("dir", STR)])

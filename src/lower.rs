@@ -23,6 +23,9 @@ use crate::source::Span;
 #[derive(Debug)]
 pub struct Graph {
     pub steps: Vec<Step>,
+    /// The objects the steps use that the build doesn't create, in the order
+    /// they were defined.
+    pub externals: Vec<External>,
     /// A group for each directory included with `subdir`, in the order they
     /// were included.
     pub groups: Vec<Group>,
@@ -38,6 +41,33 @@ pub struct Group {
     pub steps: Vec<usize>,
 }
 
+/// An object a step uses that the build doesn't create.
+#[derive(Debug)]
+pub struct External {
+    pub object: Object,
+    /// Its first definition in a build file.
+    pub span: Span,
+}
+
+/// What a step uses: the object of another step, or an external one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    /// An index into [`Graph::steps`].
+    Step(usize),
+    /// An index into [`Graph::externals`].
+    External(usize),
+}
+
+impl Graph {
+    /// The object `input` names.
+    pub fn object(&self, input: Input) -> &Object {
+        match input {
+            Input::Step(i) => &self.steps[i].object,
+            Input::External(i) => &self.externals[i].object,
+        }
+    }
+}
+
 /// Creating one object by running one CL command.
 #[derive(Debug)]
 pub struct Step {
@@ -46,8 +76,8 @@ pub struct Step {
     /// The source stream file the command reads, if any: the source a
     /// module is compiled from, or a service program's binder source.
     pub source: Option<PathBuf>,
-    /// The steps (indices into [`Graph::steps`]) whose objects this one uses.
-    pub inputs: Vec<usize>,
+    /// The objects this one uses, in the order the command names them.
+    pub inputs: Vec<Input>,
     /// The member the compiler writes events to, if the command compiles:
     /// the build reads it for included files and diagnostics.
     pub events: Option<Member>,
@@ -170,6 +200,7 @@ pub fn lower(build: &Build, source_dir: &Path) -> Result<Graph, Vec<Diagnostic>>
         build,
         source_dir,
         steps: Vec::new(),
+        externals: Vec::new(),
         scopes: Vec::new(),
         indices: HashMap::new(),
         defined: HashMap::new(),
@@ -198,6 +229,7 @@ pub fn lower(build: &Build, source_dir: &Path) -> Result<Graph, Vec<Diagnostic>>
     groups.remove(ScopeId::ROOT.index());
     Ok(Graph {
         steps: lowering.steps,
+        externals: lowering.externals,
         groups,
     })
 }
@@ -206,10 +238,12 @@ struct Lowering<'a> {
     build: &'a Build,
     source_dir: &'a Path,
     steps: Vec<Step>,
+    externals: Vec<External>,
     /// The scope of the target of each step.
     scopes: Vec<ScopeId>,
-    /// The step of each target lowered so far, by address.
-    indices: HashMap<*const Target, usize>,
+    /// The step or external object of each target lowered so far, by
+    /// address.
+    indices: HashMap<*const Target, Input>,
     /// The definition of each object, to reject duplicates that only show
     /// once the default library is applied.
     defined: HashMap<Object, Span>,
@@ -237,6 +271,15 @@ impl<'a> Lowering<'a> {
         self.defined.insert(object.clone(), target.span);
 
         let step = match &target.definition {
+            Definition::External(_) => {
+                let input = Input::External(self.externals.len());
+                self.indices.insert(Rc::as_ptr(target), input);
+                self.externals.push(External {
+                    object,
+                    span: target.span,
+                });
+                return;
+            }
             Definition::Module(module) | Definition::BoundProgram(module) => {
                 // A bound program takes the defaults for its language's
                 // modules, as its command takes the same parameters.
@@ -291,9 +334,13 @@ impl<'a> Lowering<'a> {
                 let mut objects = |targets: &[Rc<Target>]| {
                     let mut objects = Vec::new();
                     for target in targets {
-                        let &index = self.indices.get(&Rc::as_ptr(target))?;
-                        inputs.push(index);
-                        objects.push(self.steps[index].object.qualified());
+                        let &input = self.indices.get(&Rc::as_ptr(target))?;
+                        inputs.push(input);
+                        let object = match input {
+                            Input::Step(i) => &self.steps[i].object,
+                            Input::External(i) => &self.externals[i].object,
+                        };
+                        objects.push(object.qualified());
                     }
                     Some(objects)
                 };
@@ -344,7 +391,8 @@ impl<'a> Lowering<'a> {
                 }
             }
         };
-        self.indices.insert(Rc::as_ptr(target), self.steps.len());
+        self.indices
+            .insert(Rc::as_ptr(target), Input::Step(self.steps.len()));
         self.steps.push(step);
         self.scopes.push(target.scope);
     }
@@ -537,7 +585,7 @@ mod tests {
             ]
         );
         let srv = &graph.steps[2];
-        assert_eq!(srv.inputs, [1, 0]);
+        assert_eq!(srv.inputs, [Input::Step(1), Input::Step(0)]);
         assert_eq!(srv.object.path(), "/QSYS.LIB/PWLIB.LIB/SRV.SRVPGM");
         assert_eq!(srv.events, None);
         let main = &graph.steps[1];
@@ -633,8 +681,11 @@ mod tests {
                 "CRTPGM PGM(L/P) MODULE(L/P) BNDSRVPGM((L/UTIL) (CORELIB/CORE))",
             ]
         );
-        assert_eq!(graph.steps[3].inputs, [2, 1]);
-        assert_eq!(graph.steps[5].inputs, [4, 3, 1]);
+        assert_eq!(graph.steps[3].inputs, [Input::Step(2), Input::Step(1)]);
+        assert_eq!(
+            graph.steps[5].inputs,
+            [Input::Step(4), Input::Step(3), Input::Step(1)]
+        );
     }
 
     /// The binder takes the entry procedure from the first module that has
@@ -828,6 +879,51 @@ mod tests {
             lower_src(r#"defaults(library = "x"); module("a", "a.rpgle"); module("a", "a.c", library = "X");"#)
                 .unwrap_err(),
             ["module `X/A` is already defined (with the default library)"]
+        );
+    }
+
+    #[test]
+    fn external_objects() {
+        let graph = lower_src(
+            r#"defaults(library = "l");
+               m = external_module("util", library = "vendor");
+               s = external_service_program("qc2io", library = "qsys");
+               own = service_program("own", "own.rpgle");
+               program("p", "p.rpgle", bind = [s, m, own]);"#,
+        )
+        .unwrap();
+        let commands: Vec<_> = graph.steps.iter().map(|s| s.command.to_string()).collect();
+        assert_eq!(
+            commands[3],
+            "CRTPGM PGM(L/P) MODULE(L/P VENDOR/UTIL) BNDSRVPGM((QSYS/QC2IO) (L/OWN))"
+        );
+        let externals: Vec<_> = graph
+            .externals
+            .iter()
+            .map(|e| e.object.to_string())
+            .collect();
+        assert_eq!(externals, ["VENDOR/UTIL", "QSYS/QC2IO"]);
+        assert_eq!(
+            graph.steps[3].inputs,
+            [
+                Input::Step(2),
+                Input::External(0),
+                Input::External(1),
+                Input::Step(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn external_object_in_default_library() {
+        assert_eq!(
+            lower_src(
+                r#"defaults(library = "l");
+                   service_program("s", "s.rpgle");
+                   external_service_program("s", library = "l");"#
+            )
+            .unwrap_err(),
+            ["service_program `L/S` is already defined (with the default library)"]
         );
     }
 }

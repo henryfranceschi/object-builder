@@ -198,6 +198,10 @@ impl Schema {
 /// `target`, as schemas can ask for a kind of target.
 fn describe(value: &Value) -> &'static str {
     match (value, value.ty()) {
+        (Value::Target(target), _) if target.is_external() => match target.kind() {
+            TargetKind::Module => "external module",
+            _ => "external service_program",
+        },
         (Value::Target(target), _) => match target.kind() {
             TargetKind::Module => "module target",
             TargetKind::Program => "program target",

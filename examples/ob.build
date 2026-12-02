@@ -33,12 +33,17 @@ pw_srv = service_program(
     rpgle = {"option": ["*srcstmt", "*nodebugio"]},
 );
 
+# A service program from another product, which this build doesn't create.
+# Its library must be given. Programs bound to it are bound again only when
+# its signatures change.
+common = external_service_program("cm_srv", library = "cmlib");
+
 # Compile management programs.
 names = ["pw_wrkcfg", "pw_wrkmnu"];
 pgms = [];
 for name in names {
     # Each program binds to the main service program.
-    pgms += [program(name, name + ".rpgle", bind = [pw_srv], options = {"alwupd": "*yes"})];
+    pgms += [program(name, name + ".rpgle", bind = [pw_srv, common], options = {"alwupd": "*yes"})];
 }
 println(pw_srv, pgms);
 

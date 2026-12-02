@@ -5,14 +5,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use object_builder::lower::lower;
-use object_builder::{Diagnostic, Interpreter, Source, Sources, ninja, parse_file, step};
+use object_builder::{
+    Diagnostic, Interpreter, Source, Sources, ninja, parse_file, signatures, step,
+};
 
 const USAGE: &str = concat!(
     "usage: ",
     env!("CARGO_BIN_NAME"),
     " [--dump-ast] [--dump-commands] [-o <build dir>] <build file>\n       ",
     env!("CARGO_BIN_NAME"),
-    " step ..."
+    " step ...\n       ",
+    env!("CARGO_BIN_NAME"),
+    " signatures ..."
 );
 
 #[derive(Default)]
@@ -29,6 +33,10 @@ fn main() -> ExitCode {
     if args.peek().map(String::as_str) == Some("step") {
         args.next();
         return run_step(args);
+    }
+    if args.peek().map(String::as_str) == Some("signatures") {
+        args.next();
+        return run_signatures(args);
     }
 
     let mut options = Options::default();
@@ -71,6 +79,19 @@ fn run_step(args: impl Iterator<Item = String>) -> ExitCode {
         Ok(false) => ExitCode::FAILURE,
         Err(message) => {
             eprintln!("ob step: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_signatures(args: impl Iterator<Item = String>) -> ExitCode {
+    let result = signatures::Args::parse(args)
+        .map_err(|message| format!("{message}\n{}", signatures::USAGE))
+        .and_then(|args| signatures::run(&args));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("ob signatures: {message}");
             ExitCode::FAILURE
         }
     }

@@ -4,3 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+
+# On IBM i, `ob signatures` reads service program signatures through it.
+[target.'cfg(target_os = "aix")'.dependencies]
+ibmi = { path = "../ibmi/crates/ibmi" }

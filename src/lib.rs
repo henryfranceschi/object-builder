@@ -9,6 +9,7 @@ pub mod lexer;
 pub mod lower;
 pub mod ninja;
 pub mod parser;
+pub mod signatures;
 pub mod source;
 pub mod step;
 pub mod token;

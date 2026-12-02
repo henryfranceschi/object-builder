@@ -9,6 +9,14 @@
 //! target's options rebuilds it, and regenerates `build.ninja` when a build
 //! file changes.
 //!
+//! A step that binds an external module depends on the module itself. One
+//! that binds an external service program depends instead on a stamp file
+//! under `stamps/` holding its signatures, which `ob signatures` rewrites
+//! only when they change: with `restat`, ninja then binds again only the
+//! programs that would otherwise fail to activate, or that would miss a new
+//! current signature. The stamp is checked only when the service program
+//! changes.
+//!
 //! Each directory included with `subdir` gets a phony target named after it,
 //! e.g. `ninja products/pw`, which builds the objects its build files define
 //! and whatever they use.
@@ -16,7 +24,7 @@
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::lower::{Graph, Step};
+use crate::lower::{Graph, Input, Object, ObjectType, Step};
 
 /// Where the build file and the `ob` executable are, which the generated
 /// file refers to.
@@ -68,6 +76,12 @@ pub fn generate(graph: &Graph, setup: Setup<'_>) -> Result<String, Error> {
     writeln!(w).unwrap();
     writeln!(w, "  build_file = {}", value(&shell_quote(&build_file))?).unwrap();
 
+    for external in &graph.externals {
+        if external.object.ty == ObjectType::ServiceProgram {
+            writeln!(w).unwrap();
+            signatures(w, &external.object)?;
+        }
+    }
     for step in &graph.steps {
         writeln!(w).unwrap();
         self::step(w, graph, step)?;
@@ -100,6 +114,11 @@ rule compile
 rule bind
   command = $ob step $args
   description = $description
+
+rule signatures
+  command = $ob signatures $args
+  description = $description
+  restat = 1
 ";
 
 fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
@@ -151,8 +170,48 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     Ok(())
 }
 
+/// What ninja knows the inputs of `step` by: the object a step creates, or
+/// for an external service program, the stamp of its signatures.
 fn graph_inputs<'a>(graph: &'a Graph, step: &'a Step) -> impl Iterator<Item = String> + 'a {
-    step.inputs.iter().map(|&i| graph.steps[i].object.path())
+    step.inputs.iter().map(|&input| {
+        let object = graph.object(input);
+        match input {
+            Input::External(_) if object.ty == ObjectType::ServiceProgram => stamp(object),
+            _ => object.path(),
+        }
+    })
+}
+
+/// The edge that writes the stamp of an external service program's
+/// signatures, rerun whenever the service program changes.
+fn signatures(w: &mut String, object: &Object) -> Result<(), Error> {
+    let stamp = stamp(object);
+    writeln!(
+        w,
+        "build {}: signatures {}",
+        path(&stamp)?,
+        path(&object.path())?
+    )
+    .unwrap();
+    writeln!(
+        w,
+        "  description = {}",
+        value(&format!("Checking the signatures of {object}"))?
+    )
+    .unwrap();
+    let args = format!(
+        "--object {} --stamp {}",
+        shell_quote(&object.to_string()),
+        shell_quote(&stamp)
+    );
+    writeln!(w, "  args = {}", value(&args)?).unwrap();
+    Ok(())
+}
+
+/// The stamp file of an external service program's signatures, relative to
+/// the build directory.
+fn stamp(object: &Object) -> String {
+    format!("stamps/{}/{}.SRVPGM.sig", object.lib, object.name)
 }
 
 /// Quotes `s` as one POSIX shell word.
@@ -308,5 +367,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Binding an external service program depends on the stamp of its
+    /// signatures, which is checked when the service program changes; an
+    /// external module is bound by copy, so binding depends on the module.
+    #[test]
+    fn external_objects() {
+        let ninja = generate_src(
+            r#"m = external_module("util", library = "vendor");
+               s = external_service_program("qc2io", library = "qsys");
+               program("p", "p.rpgle", library = "l", bind = [s, m]);"#,
+        )
+        .unwrap();
+        assert!(ninja.contains(
+            "rule signatures\n  command = $ob signatures $args\n  description = $description\n  restat = 1\n"
+        ));
+        assert!(ninja.contains(
+            "\nbuild stamps/QSYS/QC2IO.SRVPGM.sig: signatures /QSYS.LIB/QSYS.LIB/QC2IO.SRVPGM\n  \
+             description = Checking the signatures of QSYS/QC2IO\n  \
+             args = --object QSYS/QC2IO --stamp stamps/QSYS/QC2IO.SRVPGM.sig\n"
+        ));
+        assert!(ninja.contains(
+            "\nbuild /QSYS.LIB/L.LIB/P.PGM: bind /QSYS.LIB/L.LIB/P.MODULE \
+             /QSYS.LIB/VENDOR.LIB/UTIL.MODULE stamps/QSYS/QC2IO.SRVPGM.sig\n"
+        ));
+        assert!(!ninja.contains("UTIL.MODULE: "));
     }
 }

@@ -78,6 +78,10 @@ pub enum Definition {
     /// A program compiled from one source, with the language's command for
     /// programs.
     BoundProgram(Module),
+    /// An object of this kind that the build uses but doesn't create, such
+    /// as a service program from another product. Only modules and service
+    /// programs, which can be bound.
+    External(TargetKind),
 }
 
 #[derive(Debug)]
@@ -117,13 +121,23 @@ impl Target {
             Definition::Program(_) => TargetKind::Program,
             Definition::ServiceProgram(_) => TargetKind::ServiceProgram,
             Definition::BoundProgram(_) => TargetKind::BoundProgram,
+            Definition::External(kind) => kind,
         }
+    }
+
+    /// Whether the build uses the object without creating it.
+    pub const fn is_external(&self) -> bool {
+        matches!(self.definition, Definition::External(_))
     }
 }
 
-/// Displays the kind and qualified name, e.g. `program PWLIB/PW_WRKCFG`.
+/// Displays the kind and qualified name, e.g. `program PWLIB/PW_WRKCFG` or
+/// `external service_program QSYS/QC2IO`.
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_external() {
+            f.write_str("external ")?;
+        }
         match &self.lib {
             Some(lib) => write!(f, "{} {lib}/{}", self.kind(), self.name),
             None => write!(f, "{} {}", self.kind(), self.name),
@@ -135,8 +149,8 @@ impl fmt::Display for Target {
 #[derive(Debug)]
 pub struct Build {
     targets: Vec<Rc<Target>>,
-    /// Where each target was defined, to reject duplicates.
-    defined: HashMap<TargetKey, Span>,
+    /// Each target by what makes it distinct, to reject duplicates.
+    defined: HashMap<TargetKey, Rc<Target>>,
     /// The root build file's scope, then one for each `subdir`, in the order
     /// they were included.
     scopes: Vec<Scope>,
@@ -231,6 +245,10 @@ impl Build {
     /// Adds a target, rejecting it if one of the same kind, name and library
     /// has already been defined.
     ///
+    /// An external object can be defined again, by each build file that uses
+    /// it, which gives the first definition back. It can't also be a target
+    /// the build creates.
+    ///
     /// A target without a library can't be compared with one whose library
     /// is the default library, so lowering has to check those again.
     fn define(&mut self, target: Target) -> Result<Rc<Target>, RuntimeError> {
@@ -239,17 +257,20 @@ impl Build {
             target.name.clone(),
             target.lib.clone(),
         );
-        if let Some(&first) = self.defined.get(&key) {
+        if let Some(first) = self.defined.get(&key) {
+            if first.is_external() && target.is_external() {
+                return Ok(first.clone());
+            }
             return Err(RuntimeError::DuplicateTarget {
                 kind: target.kind(),
                 name: key.1,
                 lib: key.2,
                 span: target.span,
-                first,
+                first: first.span,
             });
         }
-        self.defined.insert(key, target.span);
         let target = Rc::new(target);
+        self.defined.insert(key, target.clone());
         self.targets.push(target.clone());
         Ok(target)
     }
@@ -315,6 +336,11 @@ pub const SERVICE_PROGRAM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
     Field::optional("options", OPTIONS),
     Field::optional("binder_source", STR),
 ]);
+
+/// The library is required, rather than taken from the defaults, as an
+/// external object isn't in the build's library, and `*LIBL` would depend on
+/// the library list of the job that binds.
+pub const EXTERNAL_KEYWORDS: &[Field] = &[Field::required("library", STR)];
 
 pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<4, 10>([
     LIBRARY,
@@ -507,6 +533,43 @@ fn define_bound(
         name,
         lib,
         definition,
+        scope: ctx.scope,
+        span: args.span,
+    })?;
+    Ok(Value::Target(target))
+}
+
+/// `external_module(name, library =)`: a module the build doesn't create, to
+/// bind by copy with `bind`. Programs bound to it are bound again when it
+/// changes.
+pub fn define_external_module(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    define_external(ctx, args, TargetKind::Module)
+}
+
+/// `external_service_program(name, library =)`: a service program the build
+/// doesn't create, such as one from another product, to bind by reference
+/// with `bind`.
+///
+/// The build checks its signatures when it changes, and binds the programs
+/// bound to it again only if they changed: a program records the signature
+/// it was bound with, and can't be activated once the service program no
+/// longer has it.
+pub fn define_external_service_program(
+    ctx: &mut Context<'_>,
+    args: Args,
+) -> Result<Value, RuntimeError> {
+    define_external(ctx, args, TargetKind::ServiceProgram)
+}
+
+fn define_external(
+    ctx: &mut Context<'_>,
+    args: Args,
+    kind: TargetKind,
+) -> Result<Value, RuntimeError> {
+    let target = ctx.build.define(Target {
+        name: object_name(&args.positional[0])?,
+        lib: library(&args)?,
+        definition: Definition::External(kind),
         scope: ctx.scope,
         span: args.span,
     })?;
@@ -1154,5 +1217,88 @@ mod tests {
         assert_eq!(PROGRAM_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
         assert_eq!(SERVICE_PROGRAM_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
         assert_eq!(DEFAULTS_KEYWORDS.last(), LANGUAGE_OPTIONS.last());
+    }
+
+    #[test]
+    fn external_objects() {
+        let (build, out) = run(r#"m = external_module("util", library = "vendor");
+               s = external_service_program("qc2io", library = "qsys");
+               program("p", "p.rpgle", bind = [s, m], entry_module = m);
+               println(m, s);"#)
+        .unwrap();
+        assert_eq!(
+            out,
+            "<external module VENDOR/UTIL> <external service_program QSYS/QC2IO>\n"
+        );
+        let program = program(build.targets().last().unwrap());
+        assert!(program.modules[1].is_external());
+        assert_eq!(program.modules[1].kind(), TargetKind::Module);
+        assert!(program.service_programs[0].is_external());
+    }
+
+    /// Each build file that uses an external object can define it; they all
+    /// get the same one, so binding it twice is still caught.
+    #[test]
+    fn external_objects_can_be_defined_again() {
+        let (_, out) = run(r#"a = external_service_program("s", library = "l");
+               b = external_service_program("S", library = "L");
+               println(a == b);"#)
+        .unwrap();
+        assert_eq!(out, "true\n");
+        assert_eq!(
+            error(
+                r#"a = external_service_program("s", library = "l");
+                   b = external_service_program("s", library = "l");
+                   program("p", "p.rpgle", bind = [a, b]);"#
+            ),
+            "external service_program L/S is bound more than once"
+        );
+    }
+
+    #[test]
+    fn external_objects_are_not_targets() {
+        assert_eq!(
+            error(
+                r#"service_program("s", "s.rpgle", library = "l");
+                   external_service_program("s", library = "l");"#
+            ),
+            "service_program `L/S` is already defined"
+        );
+        assert_eq!(
+            error(
+                r#"external_module("m", library = "l");
+                   module("m", "m.rpgle", library = "l");"#
+            ),
+            "module `L/M` is already defined"
+        );
+        // Different types of object can share a name.
+        build(
+            r#"external_module("x", library = "l");
+               external_service_program("x", library = "l");"#,
+        );
+    }
+
+    #[test]
+    fn external_objects_need_a_library() {
+        assert_eq!(
+            error(r#"external_service_program("s");"#),
+            "`external_service_program` requires the keyword argument `library`"
+        );
+        assert!(
+            error(r#"external_module("m", library = "*libl");"#)
+                .starts_with("`*libl` is not a valid object name")
+        );
+    }
+
+    #[test]
+    fn external_objects_are_checked_by_kind() {
+        assert_eq!(
+            error(
+                r#"s = external_service_program("s", library = "l");
+                   program("p", "p.rpgle", entry_module = s);"#
+            ),
+            "`program` expects `entry_module` to be module target, found external \
+             service_program"
+        );
     }
 }
