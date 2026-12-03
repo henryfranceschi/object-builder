@@ -854,6 +854,6 @@ mod tests {
     #[test]
     fn example_file() {
         let ast = parse_ok(include_str!("../examples/ob.build"));
-        assert_eq!(ast.stmts.len(), 15);
+        assert_eq!(ast.stmts.len(), 16);
     }
 }

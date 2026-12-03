@@ -1,5 +1,6 @@
-//! `ob signatures`: writes the stamp of an external service program's
-//! signatures for a generated ninja build.
+//! `ob signatures`: writes the stamp of a service program's signatures for
+//! a generated ninja build, for the build's own service programs and
+//! external ones alike.
 //!
 //! ```text
 //! ob signatures --object <lib>/<name> --stamp <path>

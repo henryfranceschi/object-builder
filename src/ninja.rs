@@ -9,13 +9,14 @@
 //! target's options rebuilds it, and regenerates `build.ninja` when a build
 //! file changes.
 //!
-//! A step that binds an external module depends on the module itself. One
-//! that binds an external service program depends instead on a stamp file
-//! under `stamps/` holding its signatures, which `ob signatures` rewrites
-//! only when they change: with `restat`, ninja then binds again only the
-//! programs that would otherwise fail to activate, or that would miss a new
-//! current signature. The stamp is checked only when the service program
-//! changes.
+//! A step that binds a module depends on the module itself. One that binds a
+//! service program, the build's own or an external one, depends instead on
+//! a stamp file under `stamps/` holding its signatures, which
+//! `ob signatures` rewrites only when they change: with `restat`, ninja then
+//! binds again only the programs that would otherwise fail to activate, or
+//! that would miss a new current signature, and not every program bound to
+//! a service program each time it is created again. The stamp is checked
+//! only when the service program changes.
 //!
 //! Each directory included with `subdir` gets a phony target named after it,
 //! e.g. `ninja products/pw`, which builds the objects its build files define
@@ -82,9 +83,21 @@ pub fn generate(graph: &Graph, setup: Setup<'_>) -> Result<String, Error> {
             signatures(w, &external.object)?;
         }
     }
+    // The build's own service programs that other steps bind.
+    let mut bound = vec![false; graph.steps.len()];
     for step in &graph.steps {
+        for &input in &step.inputs {
+            if let Input::Step(i) = input {
+                bound[i] |= graph.steps[i].object.ty == ObjectType::ServiceProgram;
+            }
+        }
+    }
+    for (step, bound) in graph.steps.iter().zip(bound) {
         writeln!(w).unwrap();
         self::step(w, graph, step)?;
+        if bound {
+            signatures(w, &step.object)?;
+        }
     }
     if !graph.groups.is_empty() {
         writeln!(w).unwrap();
@@ -170,20 +183,21 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     Ok(())
 }
 
-/// What ninja knows the inputs of `step` by: the object a step creates, or
-/// for an external service program, the stamp of its signatures.
+/// What ninja knows the inputs of `step` by: the object itself, or for a
+/// service program, the stamp of its signatures.
 fn graph_inputs<'a>(graph: &'a Graph, step: &'a Step) -> impl Iterator<Item = String> + 'a {
     step.inputs.iter().map(|&input| {
         let object = graph.object(input);
-        match input {
-            Input::External(_) if object.ty == ObjectType::ServiceProgram => stamp(object),
-            _ => object.path(),
+        if object.ty == ObjectType::ServiceProgram {
+            stamp(object)
+        } else {
+            object.path()
         }
     })
 }
 
-/// The edge that writes the stamp of an external service program's
-/// signatures, rerun whenever the service program changes.
+/// The edge that writes the stamp of a service program's signatures, rerun
+/// whenever the service program changes.
 fn signatures(w: &mut String, object: &Object) -> Result<(), Error> {
     let stamp = stamp(object);
     writeln!(
@@ -208,8 +222,9 @@ fn signatures(w: &mut String, object: &Object) -> Result<(), Error> {
     Ok(())
 }
 
-/// The stamp file of an external service program's signatures, relative to
-/// the build directory.
+/// The stamp file of a service program's signatures, relative to the build
+/// directory. The build's own service programs and external ones can't
+/// share a name, so neither can their stamps.
 fn stamp(object: &Object) -> String {
     format!("stamps/{}/{}.SRVPGM.sig", object.lib, object.name)
 }
@@ -393,5 +408,31 @@ mod tests {
              /QSYS.LIB/VENDOR.LIB/UTIL.MODULE stamps/QSYS/QC2IO.SRVPGM.sig\n"
         ));
         assert!(!ninja.contains("UTIL.MODULE: "));
+    }
+
+    /// The build's own service programs are tracked by their signatures as
+    /// well, when another step binds them; the stamp's edge follows the
+    /// service program's.
+    #[test]
+    fn bound_service_programs() {
+        let ninja = generate_src(
+            r#"defaults(library = "l");
+               s = service_program("s", "s.rpgle");
+               service_program("t", "t.rpgle");
+               program("p", "p.rpgle", bind = [s]);"#,
+        )
+        .unwrap();
+        assert!(ninja.contains(
+            "\n  args = --target /QSYS.LIB/L.LIB/S.SRVPGM --curlib L -- \
+             'CRTSRVPGM SRVPGM(L/S) MODULE(L/S) EXPORT(*ALL)'\n\
+             build stamps/L/S.SRVPGM.sig: signatures /QSYS.LIB/L.LIB/S.SRVPGM\n  \
+             description = Checking the signatures of L/S\n  \
+             args = --object L/S --stamp stamps/L/S.SRVPGM.sig\n"
+        ));
+        assert!(ninja.contains(
+            "\nbuild /QSYS.LIB/L.LIB/P.PGM: bind /QSYS.LIB/L.LIB/P.MODULE \
+             stamps/L/S.SRVPGM.sig\n"
+        ));
+        assert!(!ninja.contains("stamps/L/T."));
     }
 }
