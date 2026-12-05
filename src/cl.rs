@@ -346,6 +346,26 @@ pub static CRTSRVPGM: Command = Command {
     compileopt_include_dirs: false,
 };
 
+const PROGRAMS: &str = "the programs a command names are given with `program`, \
+     `validity_checker` and `prompt_override`";
+
+/// Creates a command. Its events file gives its source, and errors in it.
+pub static CRTCMD: Command = Command {
+    name: "CRTCMD",
+    reserved: &[
+        ("CMD", "the command's name and library come from the target"),
+        ("PGM", PROGRAMS),
+        ("VLDCKR", PROGRAMS),
+        ("PMTOVRPGM", PROGRAMS),
+        ("SRCSTMF", SOURCE),
+        ("SRCFILE", STREAM_FILES),
+        ("SRCMBR", STREAM_FILES),
+    ],
+    compiles: true,
+    include_dirs: false,
+    compileopt_include_dirs: false,
+};
+
 /// A source language, which decides how a source is compiled into a module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Language {

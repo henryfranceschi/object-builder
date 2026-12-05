@@ -207,6 +207,7 @@ fn describe(value: &Value) -> &'static str {
             TargetKind::Program => "program target",
             TargetKind::ServiceProgram => "service_program target",
             TargetKind::BoundProgram => "bound_program target",
+            TargetKind::Command => "command target",
         },
         (_, ty) => ty.as_str(),
     }

@@ -149,7 +149,7 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     if let Some(source) = &step.source {
         inputs.push(source.to_string_lossy().into_owned());
     }
-    inputs.extend(graph_inputs(graph, step));
+    inputs.extend(graph_inputs(graph, &step.inputs));
 
     let depfile = step.events.as_ref().map(|events| {
         let depfile = format!(
@@ -174,6 +174,12 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     for input in &inputs {
         write!(w, " {}", path(input)?).unwrap();
     }
+    if !step.order_only.is_empty() {
+        w.push_str(" ||");
+        for input in graph_inputs(graph, &step.order_only) {
+            write!(w, " {}", path(&input)?).unwrap();
+        }
+    }
     writeln!(w).unwrap();
     writeln!(w, "  description = {}", value(&description)?).unwrap();
     if let Some(depfile) = depfile {
@@ -183,10 +189,10 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     Ok(())
 }
 
-/// What ninja knows the inputs of `step` by: the object itself, or for a
-/// service program, the stamp of its signatures.
-fn graph_inputs<'a>(graph: &'a Graph, step: &'a Step) -> impl Iterator<Item = String> + 'a {
-    step.inputs.iter().map(|&input| {
+/// What ninja knows `inputs` by: the object itself, or for a service
+/// program, the stamp of its signatures.
+fn graph_inputs<'a>(graph: &'a Graph, inputs: &'a [Input]) -> impl Iterator<Item = String> + 'a {
+    inputs.iter().map(|&input| {
         let object = graph.object(input);
         if object.ty == ObjectType::ServiceProgram {
             stamp(object)
@@ -434,5 +440,25 @@ mod tests {
              stamps/L/S.SRVPGM.sig\n"
         ));
         assert!(!ninja.contains("stamps/L/T."));
+    }
+
+    /// A command is compiled like a module, for its events, and its programs
+    /// are order-only inputs: changing them doesn't create it again.
+    #[test]
+    fn command() {
+        let ninja = generate_src(
+            r#"defaults(library = "l");
+               p = program("p", "p.clle");
+               command("c", "c.cmd", program = p);"#,
+        )
+        .unwrap();
+        assert!(ninja.contains(
+            "\nbuild /QSYS.LIB/L.LIB/C.CMD: compile /proj/c.cmd || /QSYS.LIB/L.LIB/P.PGM\n  \
+             description = CRTCMD L/C\n  \
+             depfile = deps/L/C.CMD.d\n  \
+             args = --target /QSYS.LIB/L.LIB/C.CMD --curlib L \
+             --events /QSYS.LIB/L.LIB/EVFEVENT.FILE/C.MBR --depfile deps/L/C.CMD.d \
+             -- 'CRTCMD CMD(L/C) SRCSTMF('\\''/proj/c.cmd'\\'') PGM(*LIBL/P) OPTION(*EVENTF)'\n"
+        ));
     }
 }

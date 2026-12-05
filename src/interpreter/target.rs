@@ -26,6 +26,7 @@ pub enum TargetKind {
     Program,
     ServiceProgram,
     BoundProgram,
+    Command,
 }
 
 impl TargetKind {
@@ -35,6 +36,7 @@ impl TargetKind {
             TargetKind::Program => "program",
             TargetKind::ServiceProgram => "service_program",
             TargetKind::BoundProgram => "bound_program",
+            TargetKind::Command => "command",
         }
     }
 
@@ -78,6 +80,7 @@ pub enum Definition {
     /// A program compiled from one source, with the language's command for
     /// programs.
     BoundProgram(Module),
+    Command(CommandDef),
     /// An object of this kind that the build uses but doesn't create, such
     /// as a service program from another product. Only modules and service
     /// programs, which can be bound.
@@ -114,6 +117,21 @@ pub struct Program {
     pub binder_source: Option<Rc<str>>,
 }
 
+/// A command, created from command definition source by CRTCMD.
+#[derive(Debug)]
+pub struct CommandDef {
+    /// The path of the source stream file, as given.
+    pub source: Rc<str>,
+    /// The program that runs the command.
+    pub program: Rc<Target>,
+    /// The program that checks the command's parameters before it runs.
+    pub validity_checker: Option<Rc<Target>>,
+    /// The program that fills in the prompt's initial values.
+    pub prompt_override: Option<Rc<Target>>,
+    /// Parameters for CRTCMD.
+    pub options: Options,
+}
+
 impl Target {
     pub const fn kind(&self) -> TargetKind {
         match self.definition {
@@ -121,6 +139,7 @@ impl Target {
             Definition::Program(_) => TargetKind::Program,
             Definition::ServiceProgram(_) => TargetKind::ServiceProgram,
             Definition::BoundProgram(_) => TargetKind::BoundProgram,
+            Definition::Command(_) => TargetKind::Command,
             Definition::External(kind) => kind,
         }
     }
@@ -342,11 +361,26 @@ pub const SERVICE_PROGRAM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
 /// the library list of the job that binds.
 pub const EXTERNAL_KEYWORDS: &[Field] = &[Field::required("library", STR)];
 
-pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<4, 10>([
+/// A program a command names: one the build creates, either way.
+const PROGRAM: Schema = Schema::Union(&[
+    Schema::Target(TargetKind::Program),
+    Schema::Target(TargetKind::BoundProgram),
+]);
+
+pub const COMMAND_KEYWORDS: &[Field] = &[
+    LIBRARY,
+    Field::required("program", PROGRAM),
+    Field::optional("validity_checker", PROGRAM),
+    Field::optional("prompt_override", PROGRAM),
+    Field::optional("options", OPTIONS),
+];
+
+pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
     LIBRARY,
     INCLUDE_DIRS,
     Field::optional("program", OPTIONS),
     Field::optional("service_program", OPTIONS),
+    Field::optional("command", OPTIONS),
 ]);
 
 /// `fields` followed by [`LANGUAGE_OPTIONS`]. `M` must be `N` plus the number
@@ -576,7 +610,44 @@ fn define_external(
     Ok(Value::Target(target))
 }
 
-/// `defaults(library =, include_dirs =, program =, service_program =, rpgle =, ...)`: sets
+/// `command(name, source, program =, validity_checker =, prompt_override =, library =, options =)`:
+/// a command created from a command definition source file by CRTCMD.
+///
+/// `program` runs the command, `validity_checker` checks its parameters
+/// first, and `prompt_override` fills in the prompt. They must be programs
+/// the build creates, and are built before the command. The command names
+/// them without a library (`*LIBL`), so they are found through the library
+/// list of the job that runs it, which lets the objects move to another
+/// library; for the same reason, the command isn't created again when they
+/// change.
+pub fn define_command(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    let name = object_name(&args.positional[0])?;
+    let lib = library(&args)?;
+    let source = path(&args.positional[1])?;
+    let program = |keyword| {
+        args.keyword(keyword).map(|arg| match &arg.node {
+            Value::Target(target) => target.clone(),
+            other => unreachable!("the signature allows only programs, found {}", other.ty()),
+        })
+    };
+    let command = CommandDef {
+        source,
+        program: program("program").expect("the signature requires `program`"),
+        validity_checker: program("validity_checker"),
+        prompt_override: program("prompt_override"),
+        options: keyword_options(&args, "options", &cl::CRTCMD)?,
+    };
+    let target = ctx.build.define(Target {
+        name,
+        lib,
+        definition: Definition::Command(command),
+        scope: ctx.scope,
+        span: args.span,
+    })?;
+    Ok(Value::Target(target))
+}
+
+/// `defaults(library =, include_dirs =, program =, service_program =, command =, rpgle =, ...)`: sets
 /// defaults for the targets of this build file and the ones it includes: the
 /// library of targets that don't give one, include directories searched
 /// after a module's own, and options for each command, which a target's own
@@ -616,6 +687,7 @@ pub fn defaults(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError
                 let command = match name {
                     "program" => &cl::CRTPGM,
                     "service_program" => &cl::CRTSRVPGM,
+                    "command" => &cl::CRTCMD,
                     _ => Language::from_name(name)
                         .expect("the signature allows only language keywords")
                         .command(),
@@ -1299,6 +1371,67 @@ mod tests {
             ),
             "`program` expects `entry_module` to be module target, found external \
              service_program"
+        );
+    }
+
+    #[test]
+    fn command_target() {
+        let (build, out) = run(r#"p = program("p", "p.rpgle");
+               v = bound_program("v", "v.clle");
+               c = command("c", "src/c.cmd", program = p, validity_checker = v,
+                   options = {"allow": ["*batch", "*interact"]});
+               println(c);"#)
+        .unwrap();
+        assert_eq!(out, "<command C>\n");
+        let Definition::Command(command) = &build.targets().last().unwrap().definition else {
+            panic!("not a command");
+        };
+        assert_eq!(&*command.source, "src/c.cmd");
+        assert_eq!(command.program.to_string(), "program P");
+        assert_eq!(
+            command.validity_checker.as_ref().map(ToString::to_string),
+            Some("bound_program V".to_owned())
+        );
+        assert!(command.prompt_override.is_none());
+        assert_eq!(params(&command.options), ["ALLOW(*batch *interact)"]);
+        // A command can share a program's name, as it's another object type.
+        self::build(r#"p = program("x", "x.rpgle"); command("x", "x.cmd", program = p);"#);
+    }
+
+    #[test]
+    fn command_errors() {
+        assert_eq!(
+            error(r#"command("c", "c.cmd");"#),
+            "`command` requires the keyword argument `program`"
+        );
+        assert_eq!(
+            error(r#"m = module("m", "m.rpgle"); command("c", "c.cmd", program = m);"#),
+            "`command` expects `program` to be program target or bound_program target, \
+             found module target"
+        );
+        assert_eq!(
+            error(r#"p = program("p", "p.rpgle"); command("c", "", program = p);"#),
+            "a path can't be empty"
+        );
+        assert_eq!(
+            error(
+                r#"p = program("p", "p.rpgle");
+                   command("c", "c.cmd", program = p, options = {"pgm": "*rexx"});"#
+            ),
+            "the CRTCMD parameter `PGM` can't be set in options: the programs a command names \
+             are given with `program`, `validity_checker` and `prompt_override`"
+        );
+        assert_eq!(
+            error(r#"defaults(command = {"srcfile": "qcmdsrc"});"#),
+            "the CRTCMD parameter `SRCFILE` can't be set in options: \
+             sources must be IFS stream files, given as the target's source"
+        );
+        assert_eq!(
+            error(
+                r#"p = program("p", "p.rpgle");
+                   command("c", "c.cmd", program = p); command("C", "d.cmd", program = p);"#
+            ),
+            "command `C` is already defined"
         );
     }
 }

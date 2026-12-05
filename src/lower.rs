@@ -78,6 +78,9 @@ pub struct Step {
     pub source: Option<PathBuf>,
     /// The objects this one uses, in the order the command names them.
     pub inputs: Vec<Input>,
+    /// Objects that must exist before this one is created, but whose
+    /// changes don't affect it, such as the programs a command names.
+    pub order_only: Vec<Input>,
     /// The member the compiler writes events to, if the command compiles:
     /// the build reads it for included files and diagnostics.
     pub events: Option<Member>,
@@ -91,6 +94,7 @@ pub enum ObjectType {
     Module,
     Program,
     ServiceProgram,
+    Command,
 }
 
 impl ObjectType {
@@ -100,6 +104,7 @@ impl ObjectType {
             ObjectType::Module => "*MODULE",
             ObjectType::Program => "*PGM",
             ObjectType::ServiceProgram => "*SRVPGM",
+            ObjectType::Command => "*CMD",
         }
     }
 
@@ -115,6 +120,7 @@ impl From<TargetKind> for ObjectType {
             TargetKind::Module => ObjectType::Module,
             TargetKind::Program | TargetKind::BoundProgram => ObjectType::Program,
             TargetKind::ServiceProgram => ObjectType::ServiceProgram,
+            TargetKind::Command => ObjectType::Command,
         }
     }
 }
@@ -141,6 +147,12 @@ impl Object {
     /// The qualified name, as CL takes it.
     fn qualified(&self) -> ClValue {
         ClValue::Raw(self.to_string().into())
+    }
+
+    /// The name qualified with `*LIBL`, to find the object through the
+    /// library list when it is used rather than in its library.
+    fn libl(&self) -> ClValue {
+        ClValue::Raw(format!("*LIBL/{}", self.name).into())
     }
 }
 
@@ -320,6 +332,7 @@ impl<'a> Lowering<'a> {
                     command: Invocation { command, params },
                     source: Some(source),
                     inputs: Vec::new(),
+                    order_only: Vec::new(),
                     span: target.span,
                 }
             }
@@ -336,11 +349,7 @@ impl<'a> Lowering<'a> {
                     for target in targets {
                         let &input = self.indices.get(&Rc::as_ptr(target))?;
                         inputs.push(input);
-                        let object = match input {
-                            Input::Step(i) => &self.steps[i].object,
-                            Input::External(i) => &self.externals[i].object,
-                        };
-                        objects.push(object.qualified());
+                        objects.push(self.object_of(input).qualified());
                     }
                     Some(objects)
                 };
@@ -386,7 +395,55 @@ impl<'a> Lowering<'a> {
                     command: Invocation { command, params },
                     source,
                     inputs,
+                    order_only: Vec::new(),
                     events: None,
+                    span: target.span,
+                }
+            }
+            Definition::Command(command) => {
+                let programs = [
+                    ("PGM", Some(&command.program)),
+                    ("VLDCKR", command.validity_checker.as_ref()),
+                    ("PMTOVRPGM", command.prompt_override.as_ref()),
+                ];
+                let source = self.resolve(target.scope, &command.source);
+                let mut params = vec![
+                    param("CMD", object.qualified()),
+                    param("SRCSTMF", self.path(&source)),
+                ];
+                // The programs are named through the library list, so only
+                // their existence matters, not their changes.
+                let mut order_only = Vec::new();
+                for (name, program) in programs {
+                    let Some(program) = program else { continue };
+                    let Some(&input) = self.indices.get(&Rc::as_ptr(program)) else {
+                        return;
+                    };
+                    params.push(param(name, self.object_of(input).libl()));
+                    if !order_only.contains(&input) {
+                        order_only.push(input);
+                    }
+                }
+                params.extend(self.options(
+                    target.scope,
+                    &cl::CRTCMD,
+                    &cl::CRTCMD,
+                    &command.options,
+                ));
+                Step {
+                    events: Some(Member {
+                        lib: object.lib.clone(),
+                        file: "EVFEVENT",
+                        name: object.name.clone(),
+                    }),
+                    object,
+                    command: Invocation {
+                        command: &cl::CRTCMD,
+                        params,
+                    },
+                    source: Some(source),
+                    inputs: Vec::new(),
+                    order_only,
                     span: target.span,
                 }
             }
@@ -395,6 +452,14 @@ impl<'a> Lowering<'a> {
             .insert(Rc::as_ptr(target), Input::Step(self.steps.len()));
         self.steps.push(step);
         self.scopes.push(target.scope);
+    }
+
+    /// The object of a step or external object lowered so far.
+    fn object_of(&self, input: Input) -> &Object {
+        match input {
+            Input::Step(i) => &self.steps[i].object,
+            Input::External(i) => &self.externals[i].object,
+        }
     }
 
     /// The directory of the build file of `scope`.
@@ -924,6 +989,38 @@ mod tests {
             )
             .unwrap_err(),
             ["service_program `L/S` is already defined (with the default library)"]
+        );
+    }
+
+    /// A command names its programs through the library list, and only
+    /// needs them to exist.
+    #[test]
+    fn command() {
+        let graph = lower_src(
+            r#"defaults(library = "l", command = {"allow": "*all", "text": quoted("default")});
+               p = program("run", "run.clle", library = "pgms");
+               v = bound_program("chk", "chk.rpgle");
+               command("cmd", "src/cmd.cmd", program = p, validity_checker = v, prompt_override = v,
+                   options = {"text": quoted("my command"), "option": "*eventf"});"#,
+        )
+        .unwrap();
+        let command = graph.steps.last().unwrap();
+        assert_eq!(
+            command.command.to_string(),
+            "CRTCMD CMD(L/CMD) SRCSTMF('/home/me/proj/src/cmd.cmd') PGM(*LIBL/RUN) \
+             VLDCKR(*LIBL/CHK) PMTOVRPGM(*LIBL/CHK) ALLOW(*all) OPTION(*eventf) \
+             TEXT('my command')"
+        );
+        assert_eq!(command.object.path(), "/QSYS.LIB/L.LIB/CMD.CMD");
+        assert_eq!(command.inputs, []);
+        assert_eq!(command.order_only, [Input::Step(1), Input::Step(2)]);
+        assert_eq!(
+            command.events.as_ref().map(Member::path).as_deref(),
+            Some("/QSYS.LIB/L.LIB/EVFEVENT.FILE/CMD.MBR")
+        );
+        assert_eq!(
+            command.source.as_deref(),
+            Some(Path::new("/home/me/proj/src/cmd.cmd"))
         );
     }
 }
