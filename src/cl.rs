@@ -192,26 +192,21 @@ const MODULE_RESERVED: &[(&str, &str)] = &[
     ("INCDIR", INCLUDE_DIRS),
 ];
 
-const fn compiler(name: &'static str, include_dirs: bool) -> Command {
+const fn compiler(name: &'static str) -> Command {
     Command {
         name,
-        // Without include directories, INCDIR is the last reserved parameter.
-        reserved: if include_dirs {
-            MODULE_RESERVED
-        } else {
-            MODULE_RESERVED.split_last().unwrap().1
-        },
+        reserved: MODULE_RESERVED,
         compiles: true,
-        include_dirs,
+        include_dirs: true,
         compileopt_include_dirs: false,
     }
 }
 
-pub static CRTRPGMOD: Command = compiler("CRTRPGMOD", true);
-pub static CRTCLMOD: Command = compiler("CRTCLMOD", true);
-pub static CRTCMOD: Command = compiler("CRTCMOD", true);
-pub static CRTCPPMOD: Command = compiler("CRTCPPMOD", true);
-pub static CRTCBLMOD: Command = compiler("CRTCBLMOD", true);
+pub static CRTRPGMOD: Command = compiler("CRTRPGMOD");
+pub static CRTCLMOD: Command = compiler("CRTCLMOD");
+pub static CRTCMOD: Command = compiler("CRTCMOD");
+pub static CRTCPPMOD: Command = compiler("CRTCPPMOD");
+pub static CRTCBLMOD: Command = compiler("CRTCBLMOD");
 
 pub static CRTSQLRPGI: Command = Command {
     name: "CRTSQLRPGI",
