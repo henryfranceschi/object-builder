@@ -336,6 +336,9 @@ pub static FUNCTIONS: &[Builtin] = &[
     Builtin::new("command", target::define_command)
         .params(&[Field::required("name", STR), Field::required("source", STR)])
         .keywords(target::COMMAND_KEYWORDS),
+    Builtin::new("display_file", target::define_display_file)
+        .params(&[Field::required("name", STR), Field::required("source", STR)])
+        .keywords(target::DISPLAY_FILE_KEYWORDS),
     Builtin::new("external_module", target::define_external_module)
         .params(&[Field::required("name", STR)])
         .keywords(target::EXTERNAL_KEYWORDS),

@@ -76,6 +76,10 @@ pub struct Step {
     /// The source stream file the command reads, if any: the source a
     /// module is compiled from, or a service program's binder source.
     pub source: Option<PathBuf>,
+    /// The member to copy `source` to before running the command, for a
+    /// command that can't read stream files. It is in QTEMP, so the copy and
+    /// the command must run in the same job.
+    pub source_member: Option<Member>,
     /// The objects this one uses, in the order the command names them.
     pub inputs: Vec<Input>,
     /// Objects that must exist before this one is created, but whose
@@ -95,6 +99,7 @@ pub enum ObjectType {
     Program,
     ServiceProgram,
     Command,
+    File,
 }
 
 impl ObjectType {
@@ -105,6 +110,7 @@ impl ObjectType {
             ObjectType::Program => "*PGM",
             ObjectType::ServiceProgram => "*SRVPGM",
             ObjectType::Command => "*CMD",
+            ObjectType::File => "*FILE",
         }
     }
 
@@ -121,6 +127,7 @@ impl From<TargetKind> for ObjectType {
             TargetKind::Program | TargetKind::BoundProgram => ObjectType::Program,
             TargetKind::ServiceProgram => ObjectType::ServiceProgram,
             TargetKind::Command => ObjectType::Command,
+            TargetKind::DisplayFile => ObjectType::File,
         }
     }
 }
@@ -300,6 +307,9 @@ impl<'a> Lowering<'a> {
                     TargetKind::Module => (defaults, "MODULE", "*MODULE"),
                     _ => (module.language.bound_command(), "PGM", "*PGM"),
                 };
+                let Some(inputs) = self.inputs(&module.files) else {
+                    return;
+                };
                 let source = self.resolve(target.scope, &module.source);
                 let mut params = match module.language {
                     Language::Sqlrpgle => vec![
@@ -331,7 +341,8 @@ impl<'a> Lowering<'a> {
                     object,
                     command: Invocation { command, params },
                     source: Some(source),
-                    inputs: Vec::new(),
+                    source_member: None,
+                    inputs,
                     order_only: Vec::new(),
                     span: target.span,
                 }
@@ -394,6 +405,7 @@ impl<'a> Lowering<'a> {
                     object,
                     command: Invocation { command, params },
                     source,
+                    source_member: None,
                     inputs,
                     order_only: Vec::new(),
                     events: None,
@@ -442,8 +454,47 @@ impl<'a> Lowering<'a> {
                         params,
                     },
                     source: Some(source),
+                    source_member: None,
                     inputs: Vec::new(),
                     order_only,
+                    span: target.span,
+                }
+            }
+            Definition::DisplayFile(file) => {
+                let source = self.resolve(target.scope, &file.source);
+                // Each step runs in a job of its own, so the member's name
+                // only has to be unique in the job.
+                let member = Member {
+                    lib: "QTEMP".into(),
+                    file: "QDDSSRC",
+                    name: object.name.clone(),
+                };
+                let mut params = vec![
+                    param("FILE", object.qualified()),
+                    param("SRCFILE", raw(&format!("{}/{}", member.lib, member.file))),
+                    param("SRCMBR", raw(&member.name)),
+                ];
+                params.extend(self.options(
+                    target.scope,
+                    &cl::CRTDSPF,
+                    &cl::CRTDSPF,
+                    &file.options,
+                ));
+                Step {
+                    events: Some(Member {
+                        lib: object.lib.clone(),
+                        file: "EVFEVENT",
+                        name: object.name.clone(),
+                    }),
+                    object,
+                    command: Invocation {
+                        command: &cl::CRTDSPF,
+                        params,
+                    },
+                    source: Some(source),
+                    source_member: Some(member),
+                    inputs: Vec::new(),
+                    order_only: Vec::new(),
                     span: target.span,
                 }
             }
@@ -452,6 +503,15 @@ impl<'a> Lowering<'a> {
             .insert(Rc::as_ptr(target), Input::Step(self.steps.len()));
         self.steps.push(step);
         self.scopes.push(target.scope);
+    }
+
+    /// The steps or external objects of `targets`, or `None` if one of them
+    /// failed to lower, which has been reported.
+    fn inputs(&self, targets: &[Rc<Target>]) -> Option<Vec<Input>> {
+        targets
+            .iter()
+            .map(|target| self.indices.get(&Rc::as_ptr(target)).copied())
+            .collect()
     }
 
     /// The object of a step or external object lowered so far.
@@ -1022,5 +1082,36 @@ mod tests {
             command.source.as_deref(),
             Some(Path::new("/home/me/proj/src/cmd.cmd"))
         );
+    }
+
+    #[test]
+    fn display_file() {
+        let graph = lower_src(
+            r#"defaults(library = "l", display_file = {"rstdsp": "*yes", "option": "*src"});
+               d = display_file("screen", "src/screen.dspf", library = "files");
+               module("m", "m.rpgle", files = [d]);"#,
+        )
+        .unwrap();
+        let file = &graph.steps[0];
+        assert_eq!(
+            file.command.to_string(),
+            "CRTDSPF FILE(FILES/SCREEN) SRCFILE(QTEMP/QDDSSRC) SRCMBR(SCREEN) \
+             OPTION(*src *EVENTF) RSTDSP(*yes)"
+        );
+        assert_eq!(file.object.path(), "/QSYS.LIB/FILES.LIB/SCREEN.FILE");
+        assert_eq!(
+            file.source.as_deref(),
+            Some(Path::new("/home/me/proj/src/screen.dspf"))
+        );
+        assert_eq!(
+            file.source_member.as_ref().map(Member::path).as_deref(),
+            Some("/QSYS.LIB/QTEMP.LIB/QDDSSRC.FILE/SCREEN.MBR")
+        );
+        assert_eq!(
+            file.events.as_ref().map(Member::path).as_deref(),
+            Some("/QSYS.LIB/FILES.LIB/EVFEVENT.FILE/SCREEN.MBR")
+        );
+        assert_eq!(graph.steps[1].inputs, [Input::Step(0)]);
+        assert_eq!(graph.steps[1].source_member, None);
     }
 }

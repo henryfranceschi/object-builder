@@ -27,6 +27,7 @@ pub enum TargetKind {
     ServiceProgram,
     BoundProgram,
     Command,
+    DisplayFile,
 }
 
 impl TargetKind {
@@ -37,6 +38,7 @@ impl TargetKind {
             TargetKind::ServiceProgram => "service_program",
             TargetKind::BoundProgram => "bound_program",
             TargetKind::Command => "command",
+            TargetKind::DisplayFile => "display_file",
         }
     }
 
@@ -81,6 +83,7 @@ pub enum Definition {
     /// programs.
     BoundProgram(Module),
     Command(CommandDef),
+    DisplayFile(DisplayFile),
     /// An object of this kind that the build uses but doesn't create, such
     /// as a service program from another product. Only modules and service
     /// programs, which can be bound.
@@ -97,6 +100,10 @@ pub struct Module {
     /// Directories to search for included files, as given, before the
     /// build-wide ones.
     pub include_dirs: Vec<Rc<str>>,
+    /// The files the source uses, which compilers don't report, so the
+    /// build compiles it after them and again when their record formats
+    /// change.
+    pub files: Vec<Rc<Target>>,
 }
 
 #[derive(Debug)]
@@ -132,6 +139,15 @@ pub struct CommandDef {
     pub options: Options,
 }
 
+/// A display file, created from DDS source by CRTDSPF.
+#[derive(Debug)]
+pub struct DisplayFile {
+    /// The path of the source stream file, as given.
+    pub source: Rc<str>,
+    /// Parameters for CRTDSPF.
+    pub options: Options,
+}
+
 impl Target {
     pub const fn kind(&self) -> TargetKind {
         match self.definition {
@@ -140,6 +156,7 @@ impl Target {
             Definition::ServiceProgram(_) => TargetKind::ServiceProgram,
             Definition::BoundProgram(_) => TargetKind::BoundProgram,
             Definition::Command(_) => TargetKind::Command,
+            Definition::DisplayFile(_) => TargetKind::DisplayFile,
             Definition::External(kind) => kind,
         }
     }
@@ -315,6 +332,10 @@ pub const SOURCES: Schema = Schema::Union(&[STR, Schema::Array(&STR)]);
 
 const LIBRARY: Field = Field::optional("library", STR);
 const INCLUDE_DIRS: Field = Field::optional("include_dirs", Schema::Array(&STR));
+const FILES: Field = Field::optional(
+    "files",
+    Schema::Array(&Schema::Target(TargetKind::DisplayFile)),
+);
 const BIND: Field = Field::optional(
     "bind",
     Schema::Array(&Schema::Union(&[
@@ -333,13 +354,19 @@ const LANGUAGE_OPTIONS: [Field; 6] = [
     Field::optional("cblle", OPTIONS),
 ];
 
-pub const MODULE_KEYWORDS: &[Field] = &[LIBRARY, INCLUDE_DIRS, Field::optional("options", OPTIONS)];
+pub const MODULE_KEYWORDS: &[Field] = &[
+    LIBRARY,
+    INCLUDE_DIRS,
+    FILES,
+    Field::optional("options", OPTIONS),
+];
 
 pub const BOUND_PROGRAM_KEYWORDS: &[Field] = MODULE_KEYWORDS;
 
-pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
+pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<6, 12>([
     LIBRARY,
     INCLUDE_DIRS,
+    FILES,
     BIND,
     Field::optional("options", OPTIONS),
     Field::optional(
@@ -348,9 +375,10 @@ pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
     ),
 ]);
 
-pub const SERVICE_PROGRAM_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
+pub const SERVICE_PROGRAM_KEYWORDS: &[Field] = &with_language_options::<6, 12>([
     LIBRARY,
     INCLUDE_DIRS,
+    FILES,
     BIND,
     Field::optional("options", OPTIONS),
     Field::optional("binder_source", STR),
@@ -375,12 +403,15 @@ pub const COMMAND_KEYWORDS: &[Field] = &[
     Field::optional("options", OPTIONS),
 ];
 
-pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<5, 11>([
+pub const DISPLAY_FILE_KEYWORDS: &[Field] = &[LIBRARY, Field::optional("options", OPTIONS)];
+
+pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<6, 12>([
     LIBRARY,
     INCLUDE_DIRS,
     Field::optional("program", OPTIONS),
     Field::optional("service_program", OPTIONS),
     Field::optional("command", OPTIONS),
+    Field::optional("display_file", OPTIONS),
 ]);
 
 /// `fields` followed by [`LANGUAGE_OPTIONS`]. `M` must be `N` plus the number
@@ -400,8 +431,12 @@ const fn with_language_options<const N: usize, const M: usize>(fields: [Field; N
     all
 }
 
-/// `module(name, source, library =, include_dirs =, options =)`: a module compiled from a source
-/// file, in the language its extension names.
+/// `module(name, source, library =, include_dirs =, files =, options =)`: a module compiled
+/// from a source file, in the language its extension names.
+///
+/// `files` lists the files the source uses, such as display files. The
+/// compiler doesn't report them, so they must be given for the module to be
+/// compiled after them, and again when their record formats change.
 pub fn define_module(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_compiled(ctx, args, TargetKind::Module)
 }
@@ -450,6 +485,7 @@ fn define_compiled(
         language,
         options,
         include_dirs: include_dirs(&args)?,
+        files: files(&args)?,
     };
     let definition = match kind {
         TargetKind::Module => Definition::Module(module),
@@ -465,13 +501,13 @@ fn define_compiled(
     Ok(Value::Target(target))
 }
 
-/// `program(name, sources..., library =, include_dirs =, bind =, options =, rpgle =, ...)`:
+/// `program(name, sources..., library =, include_dirs =, files =, bind =, options =, rpgle =, ...)`:
 /// a program bound from the modules compiled from its sources and the modules
 /// and service programs in `bind`.
 ///
 /// Each source becomes a module named after the file, in the program's
-/// library, with the program's include directories and its options for the
-/// source's language. Modules in `bind` are bound by copy after those, and
+/// library, with the program's include directories and files, and its
+/// options for the source's language. Modules in `bind` are bound by copy after those, and
 /// service programs by reference.
 ///
 /// The order given is kept, as the binder depends on it: the entry procedure
@@ -484,7 +520,7 @@ pub fn define_program(ctx: &mut Context<'_>, args: Args) -> Result<Value, Runtim
     define_bound(ctx, args, TargetKind::Program)
 }
 
-/// `service_program(name, sources..., library =, include_dirs =, bind =, binder_source =, options =, rpgle =, ...)`:
+/// `service_program(name, sources..., library =, include_dirs =, files =, bind =, binder_source =, options =, rpgle =, ...)`:
 /// a service program, with sources and binding as for `program`.
 ///
 /// `binder_source` is the path of a binder source stream file listing the
@@ -506,6 +542,7 @@ fn define_bound(
     };
     let options = keyword_options(&args, "options", command)?;
     let include_dirs = include_dirs(&args)?;
+    let files = files(&args)?;
     let language_options = Language::ALL
         .into_iter()
         .map(|l| Ok((l, keyword_options(&args, l.name(), l.command())?)))
@@ -527,6 +564,7 @@ fn define_bound(
             language,
             options: language_options[&language].clone(),
             include_dirs: include_dirs.clone(),
+            files: files.clone(),
         };
         modules.push(ctx.build.define(Target {
             name: module_name(path, span)?,
@@ -647,7 +685,33 @@ pub fn define_command(ctx: &mut Context<'_>, args: Args) -> Result<Value, Runtim
     Ok(Value::Target(target))
 }
 
-/// `defaults(library =, include_dirs =, program =, service_program =, command =, rpgle =, ...)`: sets
+/// `display_file(name, source, library =, options =)`: a display file
+/// created from a DDS source file by CRTDSPF.
+///
+/// Modules and programs that use it name it in `files`. They are compiled
+/// again only when its record formats change, as that is what a program
+/// checks when it opens the file (`LVLCHK(*YES)`): changing a constant or a
+/// field's position on the screen doesn't need it.
+///
+/// CRTDSPF can't read a stream file, so the build copies the source to a
+/// member in QTEMP first. References to fields of other files (`REF`,
+/// `REFFLD`) are resolved through the library list, and changes to those
+/// files don't create the display file again.
+pub fn define_display_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    let target = ctx.build.define(Target {
+        name: object_name(&args.positional[0])?,
+        lib: library(&args)?,
+        definition: Definition::DisplayFile(DisplayFile {
+            source: path(&args.positional[1])?,
+            options: keyword_options(&args, "options", &cl::CRTDSPF)?,
+        }),
+        scope: ctx.scope,
+        span: args.span,
+    })?;
+    Ok(Value::Target(target))
+}
+
+/// `defaults(library =, include_dirs =, program =, service_program =, command =, display_file =, rpgle =, ...)`: sets
 /// defaults for the targets of this build file and the ones it includes: the
 /// library of targets that don't give one, include directories searched
 /// after a module's own, and options for each command, which a target's own
@@ -688,6 +752,7 @@ pub fn defaults(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError
                     "program" => &cl::CRTPGM,
                     "service_program" => &cl::CRTSRVPGM,
                     "command" => &cl::CRTCMD,
+                    "display_file" => &cl::CRTDSPF,
                     _ => Language::from_name(name)
                         .expect("the signature allows only language keywords")
                         .command(),
@@ -741,6 +806,30 @@ fn object_name(arg: &Spanned<Value>) -> Result<Rc<str>, RuntimeError> {
 
 fn library(args: &Args) -> Result<Option<Rc<str>>, RuntimeError> {
     args.keyword("library").map(object_name).transpose()
+}
+
+/// The targets given with `files`, each once.
+fn files(args: &Args) -> Result<Vec<Rc<Target>>, RuntimeError> {
+    let Some(arg) = args.keyword("files") else {
+        return Ok(Vec::new());
+    };
+    let Value::Array(items) = &arg.node else {
+        unreachable!(
+            "the signature should guarantee an array, found {}",
+            arg.node.ty()
+        );
+    };
+    let mut files: Vec<Rc<Target>> = Vec::new();
+    for item in items.iter() {
+        let Value::Target(file) = item else {
+            unreachable!("the signature allows only targets, found {}", item.ty());
+        };
+        if files.iter().any(|f| Rc::ptr_eq(f, file)) {
+            return Err(invalid(arg.span, format!("{file} is given more than once")));
+        }
+        files.push(file.clone());
+    }
+    Ok(files)
 }
 
 fn include_dirs(args: &Args) -> Result<Vec<Rc<str>>, RuntimeError> {
@@ -1432,6 +1521,62 @@ mod tests {
                    command("c", "c.cmd", program = p); command("C", "d.cmd", program = p);"#
             ),
             "command `C` is already defined"
+        );
+    }
+
+    #[test]
+    fn display_file_target() {
+        let build = build(
+            r#"d = display_file("screen", "src/screen.dspf", options = {"rstdsp": "*yes"});
+               m = module("m", "m.rpgle", files = [d]);
+               program("p", "p.rpgle", "q.clle", files = [d]);
+               bound_program("b", "b.rpgle", files = [d]);"#,
+        );
+        let [file, m, p, q, _, b] = build.targets() else {
+            panic!("{:?}", build.targets())
+        };
+        assert_eq!(file.to_string(), "display_file SCREEN");
+        let Definition::DisplayFile(definition) = &file.definition else {
+            panic!("not a display file");
+        };
+        assert_eq!(&*definition.source, "src/screen.dspf");
+        assert_eq!(params(&definition.options), ["RSTDSP(*yes)"]);
+        // Implicit modules get the program's files.
+        for target in [m, p, q] {
+            assert!(Rc::ptr_eq(&module(target).files[0], file), "{target}");
+        }
+        let Definition::BoundProgram(b) = &b.definition else {
+            panic!("not a bound program");
+        };
+        assert!(Rc::ptr_eq(&b.files[0], file));
+    }
+
+    #[test]
+    fn display_file_errors() {
+        assert_eq!(
+            error(r#"display_file("d", "d.dspf", options = {"srcmbr": "d"});"#),
+            "the CRTDSPF parameter `SRCMBR` can't be set in options: the source comes from the target"
+        );
+        assert_eq!(
+            error(r#"defaults(display_file = {"file": "x"});"#),
+            "the CRTDSPF parameter `FILE` can't be set in options: \
+             the file's name and library come from the target"
+        );
+        assert_eq!(
+            error(r#"d = display_file("d", "d.dspf"); module("m", "m.rpgle", files = [d, d]);"#),
+            "display_file D is given more than once"
+        );
+        assert_eq!(
+            error(r#"m = module("m", "m.rpgle"); module("n", "n.rpgle", files = [m]);"#),
+            "`module` expects `files[0]` to be display_file target, found module target"
+        );
+        assert_eq!(
+            error(r#"display_file("d", "d.dspf", files = []);"#),
+            "`display_file` has no keyword argument `files`"
+        );
+        assert_eq!(
+            error(r#"d = display_file("d", "d.dspf"); defaults(files = [d]);"#),
+            "`defaults` has no keyword argument `files`"
         );
     }
 }

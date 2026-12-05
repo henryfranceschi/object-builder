@@ -1,7 +1,8 @@
 //! `ob step`: runs one step of a generated ninja build on the IBM i.
 //!
 //! ```text
-//! ob step --target <object path> [--curlib <lib>] [--events <member path> --depfile <path>] -- <CL command>
+//! ob step --target <object path> [--curlib <lib>] [--source <path> --source-member <member path>]
+//!         [--events <member path> --depfile <path>] -- <CL command>
 //! ```
 //!
 //! It makes `--curlib` the current library of its job, so the command finds
@@ -9,6 +10,12 @@
 //! job of its own, which inherits that library list. For a compile, it then copies the events member to a stream
 //! file next to the depfile and writes the depfile from it, naming
 //! `--target` as what depends on the files the compile read.
+//!
+//! For a command that can't read stream files, `--source` is copied to
+//! `--source-member`, a member of a source file in QTEMP, which is created.
+//! QTEMP belongs to one job, so the command then runs in this process's job
+//! rather than its own. Such commands don't run PASE programs, which is the
+//! reason for a job of their own.
 //!
 //! Each step is a process, and so an IBM i job, which is slow to start; a
 //! backend with persistent jobs is planned for that.
@@ -23,8 +30,17 @@ use crate::evfevent;
 pub struct Args {
     pub target: String,
     pub curlib: Option<String>,
+    pub source_member: Option<SourceMember>,
     pub events: Option<Events>,
     pub command: String,
+}
+
+/// A source stream file to copy to a member in QTEMP for the command.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SourceMember {
+    pub source: PathBuf,
+    /// The member's path, `/QSYS.LIB/QTEMP.LIB/<file>.FILE/<member>.MBR`.
+    pub member: String,
 }
 
 /// Where a compile's events are, and the depfile to write from them.
@@ -34,19 +50,22 @@ pub struct Events {
     pub depfile: PathBuf,
 }
 
-pub const USAGE: &str = "usage: ob step --target <object> [--curlib <lib>] [--events <member> --depfile <path>] -- <CL command>";
+pub const USAGE: &str = "usage: ob step --target <object> [--curlib <lib>] [--source <path> --source-member <member>] [--events <member> --depfile <path>] -- <CL command>";
 
 impl Args {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut args = args.into_iter();
         let (mut target, mut curlib, mut member, mut depfile, mut command) =
             (None, None, None, None, None);
+        let (mut source, mut source_member) = (None, None);
         while let Some(arg) = args.next() {
             let slot = match arg.as_str() {
                 "--target" => &mut target,
                 "--curlib" => &mut curlib,
                 "--events" => &mut member,
                 "--depfile" => &mut depfile,
+                "--source" => &mut source,
+                "--source-member" => &mut source_member,
                 "--" => {
                     command = args.next();
                     if let Some(extra) = args.next() {
@@ -71,9 +90,25 @@ impl Args {
             (None, None) => None,
             _ => return Err("`--events` and `--depfile` go together".to_owned()),
         };
+        let source_member = match (source, source_member) {
+            (Some(source), Some(member)) => {
+                if qtemp_source_file(&member).is_none() {
+                    return Err(format!(
+                        "`{member}` is not the path of a member of a file in QTEMP"
+                    ));
+                }
+                Some(SourceMember {
+                    source: source.into(),
+                    member,
+                })
+            }
+            (None, None) => None,
+            _ => return Err("`--source` and `--source-member` go together".to_owned()),
+        };
         Ok(Self {
             target,
             curlib,
+            source_member,
             events,
             command,
         })
@@ -88,13 +123,64 @@ pub fn run(args: &Args) -> Result<bool, String> {
     {
         return Err(format!("couldn't make `{lib}` the current library"));
     }
-    if !cl(&args.command, Job::Spawned)? {
+    let job = match &args.source_member {
+        Some(source_member) => {
+            copy_source(source_member)?;
+            Job::This
+        }
+        None => Job::Spawned,
+    };
+    if !cl(&args.command, job)? {
         return Ok(false);
     }
     if let Some(events) = &args.events {
         write_depfile(&args.target, events)?;
     }
     Ok(true)
+}
+
+/// Creates the source file in QTEMP and copies the source to its member.
+fn copy_source(source_member: &SourceMember) -> Result<(), String> {
+    let file = qtemp_source_file(&source_member.member).expect("checked when parsed");
+    // A record holds 80 characters of source, the most DDS reads.
+    if !cl(
+        &format!("CRTSRCPF FILE(QTEMP/{file}) RCDLEN(92)"),
+        Job::This,
+    )? {
+        return Err(format!("couldn't create the source file QTEMP/{file}"));
+    }
+    let source = absolute(&source_member.source)?;
+    let copied = cl(
+        &format!(
+            "CPYFRMSTMF FROMSTMF({}) TOMBR({}) MBROPT(*REPLACE)",
+            cl_string(&source.to_string_lossy()),
+            cl_string(&source_member.member),
+        ),
+        Job::This,
+    )?;
+    if !copied {
+        return Err(format!(
+            "couldn't copy `{}` to `{}`",
+            source.display(),
+            source_member.member
+        ));
+    }
+    Ok(())
+}
+
+/// The name of the file in QTEMP that `member` is a member of, given its
+/// path, `/QSYS.LIB/QTEMP.LIB/<file>.FILE/<member>.MBR`.
+fn qtemp_source_file(member: &str) -> Option<&str> {
+    let rest = member.strip_prefix("/QSYS.LIB/QTEMP.LIB/")?;
+    let (file, member) = rest.split_once('/')?;
+    let file = file.strip_suffix(".FILE")?;
+    let member = member.strip_suffix(".MBR")?;
+    let is_name = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "$#@_".contains(c))
+    };
+    (is_name(file) && is_name(member)).then_some(file)
 }
 
 fn write_depfile(target: &str, events: &Events) -> Result<(), String> {
@@ -208,6 +294,7 @@ mod tests {
             Ok(Args {
                 target: "/t".into(),
                 curlib: None,
+                source_member: None,
                 events: Some(Events {
                     member: "/e".into(),
                     depfile: "d/x.d".into()
@@ -230,5 +317,44 @@ mod tests {
         assert!(parse(&["--target", "/t"]).is_err());
         assert!(parse(&["--target"]).is_err());
         assert!(parse(&["--target", "/t", "--", "a", "b"]).is_err());
+    }
+
+    #[test]
+    fn source_member() {
+        let member = "/QSYS.LIB/QTEMP.LIB/QDDSSRC.FILE/SCREEN.MBR";
+        assert_eq!(
+            parse(&[
+                "--target",
+                "/t",
+                "--source",
+                "s.dspf",
+                "--source-member",
+                member,
+                "--",
+                "X"
+            ])
+            .unwrap()
+            .source_member,
+            Some(SourceMember {
+                source: "s.dspf".into(),
+                member: member.into(),
+            })
+        );
+        assert_eq!(qtemp_source_file(member), Some("QDDSSRC"));
+        assert!(parse(&["--target", "/t", "--source", "s.dspf", "--", "X"]).is_err());
+        assert!(
+            parse(&[
+                "--target",
+                "/t",
+                "--source",
+                "s",
+                "--source-member",
+                "/QSYS.LIB/L.LIB/QDDSSRC.FILE/S.MBR",
+                "--",
+                "X"
+            ])
+            .unwrap_err()
+            .contains("not the path of a member of a file in QTEMP")
+        );
     }
 }

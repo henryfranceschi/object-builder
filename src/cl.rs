@@ -361,6 +361,21 @@ pub static CRTCMD: Command = Command {
     compileopt_include_dirs: false,
 };
 
+/// Creates a display file. It can't read a stream file, so the build copies
+/// the source to a member in QTEMP first, which it names with SRCFILE and
+/// SRCMBR.
+pub static CRTDSPF: Command = Command {
+    name: "CRTDSPF",
+    reserved: &[
+        ("FILE", "the file's name and library come from the target"),
+        ("SRCFILE", SOURCE),
+        ("SRCMBR", SOURCE),
+    ],
+    compiles: true,
+    include_dirs: false,
+    compileopt_include_dirs: false,
+};
+
 /// A source language, which decides how a source is compiled into a module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Language {

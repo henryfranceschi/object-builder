@@ -18,6 +18,11 @@
 //! a service program each time it is created again. The stamp is checked
 //! only when the service program changes.
 //!
+//! A compile that uses a file, given with `files`, depends in the same way
+//! on a stamp holding the file's record format level identifiers, which
+//! `ob formats` rewrites only when they change: those are what a program
+//! checks when it opens the file, so other changes to it need no compile.
+//!
 //! Each directory included with `subdir` gets a phony target named after it,
 //! e.g. `ninja products/pw`, which builds the objects its build files define
 //! and whatever they use.
@@ -83,20 +88,23 @@ pub fn generate(graph: &Graph, setup: Setup<'_>) -> Result<String, Error> {
             signatures(w, &external.object)?;
         }
     }
-    // The build's own service programs that other steps bind.
-    let mut bound = vec![false; graph.steps.len()];
+    // The build's own objects that other steps use through a stamp.
+    let mut stamped = vec![false; graph.steps.len()];
     for step in &graph.steps {
         for &input in &step.inputs {
             if let Input::Step(i) = input {
-                bound[i] |= graph.steps[i].object.ty == ObjectType::ServiceProgram;
+                stamped[i] |= stamp(&graph.steps[i].object).is_some();
             }
         }
     }
-    for (step, bound) in graph.steps.iter().zip(bound) {
+    for (step, stamped) in graph.steps.iter().zip(stamped) {
         writeln!(w).unwrap();
         self::step(w, graph, step)?;
-        if bound {
-            signatures(w, &step.object)?;
+        if stamped {
+            match step.object.ty {
+                ObjectType::ServiceProgram => signatures(w, &step.object)?,
+                _ => formats(w, &step.object)?,
+            }
         }
     }
     if !graph.groups.is_empty() {
@@ -132,6 +140,11 @@ rule signatures
   command = $ob signatures $args
   description = $description
   restat = 1
+
+rule formats
+  command = $ob formats $args
+  description = $description
+  restat = 1
 ";
 
 fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
@@ -148,6 +161,15 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     let mut inputs = Vec::new();
     if let Some(source) = &step.source {
         inputs.push(source.to_string_lossy().into_owned());
+        if let Some(member) = &step.source_member {
+            write!(
+                args,
+                " --source {} --source-member {}",
+                shell_quote(&source.to_string_lossy()),
+                shell_quote(&member.path())
+            )
+            .unwrap();
+        }
     }
     inputs.extend(graph_inputs(graph, &step.inputs));
 
@@ -189,36 +211,37 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     Ok(())
 }
 
-/// What ninja knows `inputs` by: the object itself, or for a service
-/// program, the stamp of its signatures.
+/// What ninja knows `inputs` by: the object itself, or its stamp if it has
+/// one.
 fn graph_inputs<'a>(graph: &'a Graph, inputs: &'a [Input]) -> impl Iterator<Item = String> + 'a {
     inputs.iter().map(|&input| {
         let object = graph.object(input);
-        if object.ty == ObjectType::ServiceProgram {
-            stamp(object)
-        } else {
-            object.path()
-        }
+        stamp(object).unwrap_or_else(|| object.path())
     })
 }
 
 /// The edge that writes the stamp of a service program's signatures, rerun
 /// whenever the service program changes.
 fn signatures(w: &mut String, object: &Object) -> Result<(), Error> {
-    let stamp = stamp(object);
+    stamp_edge(w, object, "signatures", "Checking the signatures of")
+}
+
+/// The edge that writes the stamp of a file's record format level
+/// identifiers, rerun whenever the file changes.
+fn formats(w: &mut String, object: &Object) -> Result<(), Error> {
+    stamp_edge(w, object, "formats", "Checking the record formats of")
+}
+
+fn stamp_edge(w: &mut String, object: &Object, rule: &str, what: &str) -> Result<(), Error> {
+    let stamp = stamp(object).expect("the object has a stamp");
     writeln!(
         w,
-        "build {}: signatures {}",
+        "build {}: {rule} {}",
         path(&stamp)?,
         path(&object.path())?
     )
     .unwrap();
-    writeln!(
-        w,
-        "  description = {}",
-        value(&format!("Checking the signatures of {object}"))?
-    )
-    .unwrap();
+    writeln!(w, "  description = {}", value(&format!("{what} {object}"))?).unwrap();
     let args = format!(
         "--object {} --stamp {}",
         shell_quote(&object.to_string()),
@@ -228,11 +251,18 @@ fn signatures(w: &mut String, object: &Object) -> Result<(), Error> {
     Ok(())
 }
 
-/// The stamp file of a service program's signatures, relative to the build
-/// directory. The build's own service programs and external ones can't
-/// share a name, so neither can their stamps.
-fn stamp(object: &Object) -> String {
-    format!("stamps/{}/{}.SRVPGM.sig", object.lib, object.name)
+/// The stamp file that steps using `object` depend on instead of the object,
+/// relative to the build directory, if it has one: a service program's
+/// signatures, or a file's record format level identifiers. The build's own
+/// objects and external ones can't share a name, so neither can their
+/// stamps.
+fn stamp(object: &Object) -> Option<String> {
+    let kind = match object.ty {
+        ObjectType::ServiceProgram => "SRVPGM.sig",
+        ObjectType::File => "FILE.fmt",
+        _ => return None,
+    };
+    Some(format!("stamps/{}/{}.{kind}", object.lib, object.name))
 }
 
 /// Quotes `s` as one POSIX shell word.
@@ -460,5 +490,38 @@ mod tests {
              --events /QSYS.LIB/L.LIB/EVFEVENT.FILE/C.MBR --depfile deps/L/C.CMD.d \
              -- 'CRTCMD CMD(L/C) SRCSTMF('\\''/proj/c.cmd'\\'') PGM(*LIBL/P) OPTION(*EVENTF)'\n"
         ));
+    }
+
+    /// A display file's source is copied to a member first; what uses it
+    /// depends on the stamp of its record formats.
+    #[test]
+    fn display_file() {
+        let ninja = generate_src(
+            r#"defaults(library = "l");
+               d = display_file("d", "d.dspf");
+               display_file("unused", "u.dspf");
+               program("p", "p.rpgle", files = [d]);"#,
+        )
+        .unwrap();
+        assert!(ninja.contains(
+            "rule formats\n  command = $ob formats $args\n  description = $description\n  restat = 1\n"
+        ));
+        assert!(ninja.contains(
+            "\nbuild /QSYS.LIB/L.LIB/D.FILE: compile /proj/d.dspf\n  \
+             description = CRTDSPF L/D\n  \
+             depfile = deps/L/D.FILE.d\n  \
+             args = --target /QSYS.LIB/L.LIB/D.FILE --curlib L \
+             --source /proj/d.dspf --source-member /QSYS.LIB/QTEMP.LIB/QDDSSRC.FILE/D.MBR \
+             --events /QSYS.LIB/L.LIB/EVFEVENT.FILE/D.MBR --depfile deps/L/D.FILE.d \
+             -- 'CRTDSPF FILE(L/D) SRCFILE(QTEMP/QDDSSRC) SRCMBR(D) OPTION(*EVENTF)'\n\
+             build stamps/L/D.FILE.fmt: formats /QSYS.LIB/L.LIB/D.FILE\n  \
+             description = Checking the record formats of L/D\n  \
+             args = --object L/D --stamp stamps/L/D.FILE.fmt\n"
+        ));
+        assert!(ninja.contains(
+            "\nbuild /QSYS.LIB/L.LIB/P.MODULE: compile /proj/p.rpgle stamps/L/D.FILE.fmt\n"
+        ));
+        assert!(ninja.contains("\nbuild /QSYS.LIB/L.LIB/P.PGM: bind /QSYS.LIB/L.LIB/P.MODULE\n"));
+        assert!(!ninja.contains("stamps/L/UNUSED."));
     }
 }

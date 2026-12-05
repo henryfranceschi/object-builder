@@ -4,6 +4,7 @@ pub mod ast;
 pub mod cl;
 pub mod diagnostic;
 pub mod evfevent;
+pub mod formats;
 pub mod interpreter;
 pub mod lexer;
 pub mod lower;
@@ -11,6 +12,7 @@ pub mod ninja;
 pub mod parser;
 pub mod signatures;
 pub mod source;
+pub mod stamp;
 pub mod step;
 pub mod token;
 

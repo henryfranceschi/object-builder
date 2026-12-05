@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use object_builder::lower::lower;
 use object_builder::{
-    Diagnostic, Interpreter, Source, Sources, ninja, parse_file, signatures, step,
+    Diagnostic, Interpreter, Source, Sources, formats, ninja, parse_file, signatures, stamp, step,
 };
 
 const USAGE: &str = concat!(
@@ -16,7 +16,9 @@ const USAGE: &str = concat!(
     env!("CARGO_BIN_NAME"),
     " step ...\n       ",
     env!("CARGO_BIN_NAME"),
-    " signatures ..."
+    " signatures ...\n       ",
+    env!("CARGO_BIN_NAME"),
+    " formats ..."
 );
 
 #[derive(Default)]
@@ -36,7 +38,11 @@ fn main() -> ExitCode {
     }
     if args.peek().map(String::as_str) == Some("signatures") {
         args.next();
-        return run_signatures(args);
+        return run_stamp("signatures", signatures::USAGE, signatures::run, args);
+    }
+    if args.peek().map(String::as_str) == Some("formats") {
+        args.next();
+        return run_stamp("formats", formats::USAGE, formats::run, args);
     }
 
     let mut options = Options::default();
@@ -84,14 +90,20 @@ fn run_step(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-fn run_signatures(args: impl Iterator<Item = String>) -> ExitCode {
-    let result = signatures::Args::parse(args)
-        .map_err(|message| format!("{message}\n{}", signatures::USAGE))
-        .and_then(|args| signatures::run(&args));
+/// Runs `ob <name>`, a command that writes a stamp.
+fn run_stamp(
+    name: &str,
+    usage: &str,
+    run: fn(&stamp::Args) -> Result<(), String>,
+    args: impl Iterator<Item = String>,
+) -> ExitCode {
+    let result = stamp::Args::parse(args)
+        .map_err(|message| format!("{message}\n{usage}"))
+        .and_then(|args| run(&args));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("ob signatures: {message}");
+            eprintln!("ob {name}: {message}");
             ExitCode::FAILURE
         }
     }
