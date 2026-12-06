@@ -36,12 +36,18 @@ fn read(object: &str) -> Result<Vec<(String, String)>, String> {
     let name: ibmi::QualifiedName = object
         .parse()
         .map_err(|err| format!("`{object}` is not a qualified name: {err}"))?;
-    let formats = ibmi::file::record_formats(&name)
-        .map_err(|err| format!("can't read the record formats of `{object}`: {err}"))?;
-    Ok(formats
-        .into_iter()
-        .map(|format| (format.name.to_string(), format.level_id))
-        .collect())
+    let error =
+        |err: ibmi::api::Error| format!("can't read the record formats of `{object}`: {err}");
+    // `describe` lists the formats without their level identifiers, which
+    // come with each format's fields.
+    let file = ibmi::dspf::describe(&name).map_err(error)?;
+    file.formats
+        .iter()
+        .map(|info| {
+            let format = ibmi::dspf::record_format(&file.file, &info.name).map_err(error)?;
+            Ok((format.name.to_string(), format.level_id))
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "aix"))]
