@@ -29,6 +29,9 @@ use crate::evfevent;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Args {
     pub target: String,
+    /// Whether to write `target` once the command succeeds, for a command
+    /// that creates nothing.
+    pub touch: bool,
     pub curlib: Option<String>,
     pub source_member: Option<SourceMember>,
     pub events: Option<Events>,
@@ -50,7 +53,7 @@ pub struct Events {
     pub depfile: PathBuf,
 }
 
-pub const USAGE: &str = "usage: ob step --target <object> [--curlib <lib>] [--source <path> --source-member <member>] [--events <member> --depfile <path>] -- <CL command>";
+pub const USAGE: &str = "usage: ob step --target <object> [--touch] [--curlib <lib>] [--source <path> --source-member <member>] [--events <member> --depfile <path>] -- <CL command>";
 
 impl Args {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
@@ -58,8 +61,13 @@ impl Args {
         let (mut target, mut curlib, mut member, mut depfile, mut command) =
             (None, None, None, None, None);
         let (mut source, mut source_member) = (None, None);
+        let mut touch = false;
         while let Some(arg) = args.next() {
             let slot = match arg.as_str() {
+                "--touch" => {
+                    touch = true;
+                    continue;
+                }
                 "--target" => &mut target,
                 "--curlib" => &mut curlib,
                 "--events" => &mut member,
@@ -105,8 +113,14 @@ impl Args {
             (None, None) => None,
             _ => return Err("`--source` and `--source-member` go together".to_owned()),
         };
+        if touch && events.is_some() {
+            return Err(
+                "`--touch` is for commands that create nothing, which have no events".to_owned(),
+            );
+        }
         Ok(Self {
             target,
+            touch,
             curlib,
             source_member,
             events,
@@ -135,6 +149,15 @@ pub fn run(args: &Args) -> Result<bool, String> {
     }
     if let Some(events) = &args.events {
         write_depfile(&args.target, events)?;
+    }
+    if args.touch {
+        let target = Path::new(&args.target);
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("failed to create `{}`: {err}", dir.display()))?;
+        }
+        fs::write(target, "")
+            .map_err(|err| format!("failed to write `{}`: {err}", target.display()))?;
     }
     Ok(true)
 }
@@ -293,6 +316,7 @@ mod tests {
             ]),
             Ok(Args {
                 target: "/t".into(),
+                touch: false,
                 curlib: None,
                 source_member: None,
                 events: Some(Events {
@@ -317,6 +341,25 @@ mod tests {
         assert!(parse(&["--target", "/t"]).is_err());
         assert!(parse(&["--target"]).is_err());
         assert!(parse(&["--target", "/t", "--", "a", "b"]).is_err());
+        assert!(
+            parse(&["--target", "/t", "--touch", "--", "X"])
+                .unwrap()
+                .touch
+        );
+        assert!(
+            parse(&[
+                "--target",
+                "/t",
+                "--touch",
+                "--events",
+                "/e",
+                "--depfile",
+                "/d",
+                "--",
+                "X"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

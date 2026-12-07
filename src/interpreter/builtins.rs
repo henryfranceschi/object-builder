@@ -353,6 +353,14 @@ pub static FUNCTIONS: &[Builtin] = &[
     )
     .params(&[Field::required("name", STR)])
     .keywords(target::EXTERNAL_KEYWORDS),
+    Builtin::new("custom_target", target::define_custom_target)
+        .params(&[
+            Field::required("name", STR),
+            Field::required("command", STR),
+            Field::optional("parameters", target::PARAMETERS),
+        ])
+        .keywords(target::CUSTOM_TARGET_KEYWORDS),
+    Builtin::new("stream_file", target::stream_file).params(&[Field::required("path", STR)]),
     Builtin::new("defaults", target::defaults).keywords(target::DEFAULTS_KEYWORDS),
     Builtin::intrinsic("subdir", Intrinsic::Subdir)
         .params(&[Field::required("dir", STR)])

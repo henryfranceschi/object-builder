@@ -15,7 +15,7 @@ use std::rc::Rc;
 use super::builtins::{Args, Context};
 use super::error::RuntimeError;
 use super::schema::{Field, NUM, QUOTED, STR, Schema};
-use super::value::Value;
+use super::value::{Type, Value};
 use crate::ast::Spanned;
 use crate::cl::{self, ClValue, Command, Language, Options};
 use crate::source::Span;
@@ -28,6 +28,7 @@ pub enum TargetKind {
     BoundProgram,
     Command,
     DisplayFile,
+    CustomTarget,
 }
 
 impl TargetKind {
@@ -39,16 +40,21 @@ impl TargetKind {
             TargetKind::BoundProgram => "bound_program",
             TargetKind::Command => "command",
             TargetKind::DisplayFile => "display_file",
+            TargetKind::CustomTarget => "custom_target",
         }
     }
 
-    /// The kind, with those that create the same type of object merged, to
-    /// tell whether two targets would create the same object.
-    const fn object_kind(self) -> Self {
-        match self {
-            TargetKind::BoundProgram => TargetKind::Program,
-            kind => kind,
-        }
+    /// The type of object targets of this kind create, as in `*PGM`, or
+    /// `None` for custom targets, which give their own.
+    pub const fn object_type(self) -> Option<&'static str> {
+        Some(match self {
+            TargetKind::Module => "*MODULE",
+            TargetKind::Program | TargetKind::BoundProgram => "*PGM",
+            TargetKind::ServiceProgram => "*SRVPGM",
+            TargetKind::Command => "*CMD",
+            TargetKind::DisplayFile => "*FILE",
+            TargetKind::CustomTarget => return None,
+        })
     }
 }
 
@@ -84,6 +90,7 @@ pub enum Definition {
     BoundProgram(Module),
     Command(CommandDef),
     DisplayFile(DisplayFile),
+    CustomTarget(CustomTarget),
     /// An object of this kind that the build uses but doesn't create, such
     /// as a service program from another product. Only modules and service
     /// programs, which can be bound.
@@ -148,7 +155,56 @@ pub struct DisplayFile {
     pub options: Options,
 }
 
+/// Any CL command the build has no builtin for, such as RUNSQLSTM.
+#[derive(Debug)]
+pub struct CustomTarget {
+    /// The command's name, uppercased.
+    pub command: Rc<str>,
+    /// Its parameters by name, uppercased, in order.
+    pub params: Vec<(Rc<str>, Argument)>,
+    /// The type of object the command creates, uppercased, as in `*FILE`,
+    /// or `None` for an action, which creates none.
+    pub creates: Option<Rc<str>>,
+    /// What the command uses besides what its parameters name.
+    pub inputs: Vec<Argument>,
+}
+
+/// The value of a custom target's parameter, which may name what the
+/// build makes or reads.
+#[derive(Debug, Clone)]
+pub enum Argument {
+    /// A value written as given.
+    Value(ClValue),
+    /// An object the build creates or uses, written as its qualified name.
+    /// Never an action: those create no object to name.
+    Target(Rc<Target>),
+    /// A stream file, written as its absolute path in apostrophes. The path
+    /// is relative to the root build file's directory, or absolute.
+    StreamFile(Rc<Path>),
+    /// A non-empty list. Lists within lists are parenthesized.
+    List(Vec<Argument>),
+}
+
+impl Argument {
+    /// The targets and stream files the value names, in order.
+    pub fn visit(&self, f: &mut impl FnMut(&Argument)) {
+        match self {
+            Argument::List(items) => items.iter().for_each(|item| item.visit(f)),
+            other => f(other),
+        }
+    }
+}
+
 impl Target {
+    /// The type of object the target creates, as in `*PGM`, or `None` for
+    /// an action.
+    pub fn object_type(&self) -> Option<&str> {
+        match &self.definition {
+            Definition::CustomTarget(custom) => custom.creates.as_deref(),
+            _ => self.kind().object_type(),
+        }
+    }
+
     pub const fn kind(&self) -> TargetKind {
         match self.definition {
             Definition::Module(_) => TargetKind::Module,
@@ -157,6 +213,7 @@ impl Target {
             Definition::BoundProgram(_) => TargetKind::BoundProgram,
             Definition::Command(_) => TargetKind::Command,
             Definition::DisplayFile(_) => TargetKind::DisplayFile,
+            Definition::CustomTarget(_) => TargetKind::CustomTarget,
             Definition::External(kind) => kind,
         }
     }
@@ -232,9 +289,9 @@ pub struct Scope {
     pub defaults: Defaults,
 }
 
-/// What makes a target distinct: the type of object it creates (see
-/// [`TargetKind::object_kind`]), its name and library.
-type TargetKey = (TargetKind, Rc<str>, Option<Rc<str>>);
+/// What makes a target distinct: the type of object it creates, or `None`
+/// for an action, its name and library.
+type TargetKey = (Option<Rc<str>>, Rc<str>, Option<Rc<str>>);
 
 /// The defaults one build file sets, each with the span of the keyword that
 /// set it.
@@ -289,7 +346,7 @@ impl Build {
     /// is the default library, so lowering has to check those again.
     fn define(&mut self, target: Target) -> Result<Rc<Target>, RuntimeError> {
         let key = (
-            target.kind().object_kind(),
+            target.object_type().map(Rc::from),
             target.name.clone(),
             target.lib.clone(),
         );
@@ -332,9 +389,16 @@ pub const SOURCES: Schema = Schema::Union(&[STR, Schema::Array(&STR)]);
 
 const LIBRARY: Field = Field::optional("library", STR);
 const INCLUDE_DIRS: Field = Field::optional("include_dirs", Schema::Array(&STR));
+/// Custom targets must also create a file, which [`files`] checks.
 const FILES: Field = Field::optional(
     "files",
-    Schema::Array(&Schema::Target(TargetKind::DisplayFile)),
+    Schema::Array(&Schema::Named(
+        "display_file or custom_target",
+        &Schema::Union(&[
+            Schema::Target(TargetKind::DisplayFile),
+            Schema::Target(TargetKind::CustomTarget),
+        ]),
+    )),
 );
 const BIND: Field = Field::optional(
     "bind",
@@ -404,6 +468,37 @@ pub const COMMAND_KEYWORDS: &[Field] = &[
 ];
 
 pub const DISPLAY_FILE_KEYWORDS: &[Field] = &[LIBRARY, Field::optional("options", OPTIONS)];
+
+const ARGUMENT_SCALAR: Schema = Schema::Union(&[
+    STR,
+    NUM,
+    QUOTED,
+    Schema::Type(Type::Target),
+    Schema::Type(Type::StreamFile),
+]);
+const ARGUMENT_ELEMENT: Schema = Schema::Named(
+    "list element",
+    &Schema::Union(&[ARGUMENT_SCALAR, Schema::Array(&ARGUMENT_SCALAR)]),
+);
+
+/// The parameters of a custom target's command: like [`OPTIONS`], but
+/// values may also be targets and stream files.
+pub const PARAMETERS: Schema = Schema::Map(&Schema::Named(
+    "parameter value",
+    &Schema::Union(&[ARGUMENT_SCALAR, Schema::Array(&ARGUMENT_ELEMENT)]),
+));
+
+pub const CUSTOM_TARGET_KEYWORDS: &[Field] = &[
+    LIBRARY,
+    Field::optional("creates", STR),
+    Field::optional(
+        "inputs",
+        Schema::Array(&Schema::Union(&[
+            Schema::Type(Type::Target),
+            Schema::Type(Type::StreamFile),
+        ])),
+    ),
+];
 
 pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<6, 12>([
     LIBRARY,
@@ -711,6 +806,137 @@ pub fn define_display_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, R
     Ok(Value::Target(target))
 }
 
+/// `custom_target(name, command, parameters, library =, creates =, inputs =)`:
+/// runs any CL command, for what the build has no builtin for, such as SQL
+/// scripts with RUNSQLSTM.
+///
+/// `parameters` are written like `options`, except that a target is
+/// written as its qualified name, and `stream_file(path)` as the file's
+/// absolute path. Both are inputs of the command, which runs again when
+/// they change; `inputs` adds what the command uses without naming it. As
+/// for compiles, a file counts as changed when its record formats do, and
+/// a service program when its signatures do.
+///
+/// With `creates`, the command creates the object `name` of that type, in
+/// `library`, which other targets can use; it should create it again
+/// without failing when it runs again. Without it, the target is an action,
+/// which creates nothing and runs whenever what it uses changes.
+///
+/// The command runs with the target's library as the current library,
+/// where most commands put what they create when it isn't qualified.
+pub fn define_custom_target(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    let name = object_name(&args.positional[0])?;
+    let lib = library(&args)?;
+    let command_arg = &args.positional[1];
+    let command = cl::object_name(string(&command_arg.node)).map_err(|why| {
+        invalid(
+            command_arg.span,
+            format!(
+                "`{}` is not a valid command name: {why}",
+                string(&command_arg.node)
+            ),
+        )
+    })?;
+
+    let mut params: Vec<(Rc<str>, Argument)> = Vec::new();
+    if let Some(arg) = args.get(2) {
+        let Value::Dict(entries) = &arg.node else {
+            unreachable!(
+                "the signature should guarantee a dict, found {}",
+                arg.node.ty()
+            );
+        };
+        let invalid = |message| invalid(arg.span, message);
+        for (key, value) in entries.iter() {
+            let param = cl::param_name(key)
+                .map_err(|why| invalid(format!("`{key}` is not a CL parameter name: {why}")))?;
+            let value = argument(value)
+                .map_err(|why| invalid(format!("invalid value for `{param}`: {why}")))?;
+            if params.iter().any(|(p, _)| *p == param) {
+                return Err(invalid(format!(
+                    "`{param}` is given more than once (parameter names ignore case)"
+                )));
+            }
+            params.push((param, value));
+        }
+    }
+
+    let creates = args
+        .keyword("creates")
+        .map(|arg| {
+            let ty = string(&arg.node).to_ascii_uppercase();
+            let valid = ty.strip_prefix('*').is_some_and(|rest| {
+                (1..=9).contains(&rest.len())
+                    && rest.starts_with(|c: char| c.is_ascii_uppercase())
+                    && rest.chars().all(|c| c.is_ascii_alphanumeric())
+            });
+            if valid {
+                Ok(Rc::from(ty))
+            } else {
+                Err(invalid(
+                    arg.span,
+                    format!(
+                        "`{}` is not an object type: it should look like `*FILE`",
+                        string(&arg.node)
+                    ),
+                ))
+            }
+        })
+        .transpose()?;
+
+    let inputs = match args.keyword("inputs") {
+        Some(arg) => {
+            let Value::Array(items) = &arg.node else {
+                unreachable!(
+                    "the signature should guarantee an array, found {}",
+                    arg.node.ty()
+                );
+            };
+            items
+                .iter()
+                .map(|item| match item {
+                    Value::Target(target) => Argument::Target(target.clone()),
+                    Value::StreamFile(path) => Argument::StreamFile(path.clone()),
+                    other => unreachable!("the signature allows no {} inputs", other.ty()),
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+
+    let target = ctx.build.define(Target {
+        name,
+        lib,
+        definition: Definition::CustomTarget(CustomTarget {
+            command,
+            params,
+            creates,
+            inputs,
+        }),
+        scope: ctx.scope,
+        span: args.span,
+    })?;
+    Ok(Value::Target(target))
+}
+
+/// `stream_file(path)`: a stream file, for a custom target's parameters or
+/// inputs, with `path` resolved against the directory of the build file
+/// that calls it, wherever the value is used.
+pub fn stream_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    let given = path(&args.positional[0])?;
+    // Without `.` components, so the same file is always written the same
+    // way; `..` is kept, as for sources.
+    let path: PathBuf = ctx
+        .build
+        .scope(ctx.scope)
+        .dir
+        .join(&*given)
+        .components()
+        .filter(|c| *c != std::path::Component::CurDir)
+        .collect();
+    Ok(Value::StreamFile(Rc::from(path.as_path())))
+}
+
 /// `defaults(library =, include_dirs =, program =, service_program =, command =, display_file =, rpgle =, ...)`: sets
 /// defaults for the targets of this build file and the ones it includes: the
 /// library of targets that don't give one, include directories searched
@@ -824,6 +1050,12 @@ fn files(args: &Args) -> Result<Vec<Rc<Target>>, RuntimeError> {
         let Value::Target(file) = item else {
             unreachable!("the signature allows only targets, found {}", item.ty());
         };
+        if file.object_type() != Some("*FILE") {
+            return Err(invalid(
+                arg.span,
+                format!("{file} doesn't create a file: give it `creates = \"*FILE\"`"),
+            ));
+        }
         if files.iter().any(|f| Rc::ptr_eq(f, file)) {
             return Err(invalid(arg.span, format!("{file} is given more than once")));
         }
@@ -1009,6 +1241,24 @@ fn options(arg: &Spanned<Value>, command: &Command) -> Result<Options, RuntimeEr
         }
     }
     Ok(options)
+}
+
+/// A custom target's parameter value.
+fn argument(value: &Value) -> Result<Argument, String> {
+    match value {
+        Value::Target(target) if target.object_type().is_none() => Err(format!(
+            "{target} is an action, which creates no object to name; list it in `inputs` instead"
+        )),
+        Value::Target(target) => Ok(Argument::Target(target.clone())),
+        Value::StreamFile(path) => Ok(Argument::StreamFile(path.clone())),
+        Value::Array(items) if items.is_empty() => Err("a list can't be empty".to_owned()),
+        Value::Array(items) => items
+            .iter()
+            .map(argument)
+            .collect::<Result<_, _>>()
+            .map(Argument::List),
+        other => cl_value(other).map(Argument::Value),
+    }
 }
 
 fn cl_value(value: &Value) -> Result<ClValue, String> {
@@ -1568,7 +1818,7 @@ mod tests {
         );
         assert_eq!(
             error(r#"m = module("m", "m.rpgle"); module("n", "n.rpgle", files = [m]);"#),
-            "`module` expects `files[0]` to be display_file target, found module target"
+            "`module` expects `files[0]` to be display_file or custom_target, found module target"
         );
         assert_eq!(
             error(r#"display_file("d", "d.dspf", files = []);"#),
@@ -1578,5 +1828,54 @@ mod tests {
             error(r#"d = display_file("d", "d.dspf"); defaults(files = [d]);"#),
             "`defaults` has no keyword argument `files`"
         );
+    }
+
+    #[test]
+    fn custom_target_errors() {
+        assert_eq!(
+            error(r#"custom_target("t", "run sql");"#),
+            "`run sql` is not a valid command name: it may only contain letters, digits, `$`, `#`, `@` and `_`"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", creates = "file");"#),
+            "`file` is not an object type: it should look like `*FILE`"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", {"a": 1, "A": 2});"#),
+            "`A` is given more than once (parameter names ignore case)"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", {"text": "two words"});"#),
+            "invalid value for `TEXT`: \"two words\" contains whitespace; use quoted(...) for text, \
+             or an array for a list"
+        );
+        assert_eq!(
+            error(r#"a = custom_target("a", "x"); custom_target("t", "x", {"obj": a});"#),
+            "invalid value for `OBJ`: custom_target A is an action, which creates no object to \
+             name; list it in `inputs` instead"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", {"obj": [[]]});"#),
+            "invalid value for `OBJ`: a list can't be empty"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", {"obj": {}});"#),
+            "`custom_target` expects `parameters[\"obj\"]` to be parameter value, found dict"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", inputs = ["a.sql"]);"#),
+            "`custom_target` expects `inputs[0]` to be target or stream_file, found string"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", creates = "*dtaara"); module("m", "m.rpgle", files = [t]);"#
+            ),
+            "custom_target T doesn't create a file: give it `creates = \"*FILE\"`"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", creates = "*file"); display_file("t", "t.dspf");"#),
+            "display_file `T` is already defined"
+        );
+        assert_eq!(error(r#"stream_file("");"#), "a path can't be empty");
     }
 }

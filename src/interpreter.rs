@@ -736,6 +736,18 @@ mod tests {
     }
 
     #[test]
+    fn stream_file_is_relative_to_its_build_file() {
+        let out = run_files(
+            r#"println(subdir("a")["f"], stream_file("./b/../c.sql"));"#,
+            &[("a/ob.build", r#"f = stream_file("sql/x.sql");"#)],
+        );
+        assert_eq!(
+            out.unwrap(),
+            "stream_file(\"a/sql/x.sql\") stream_file(\"b/../c.sql\")\n"
+        );
+    }
+
+    #[test]
     fn subdir() {
         // A build file starts with only the builtins and what is passed in.
         let out = run_files(r#"x = 1; subdir("a");"#, &[("a/ob.build", "println(x);")]);

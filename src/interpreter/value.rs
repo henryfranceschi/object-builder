@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 use std::ptr;
 use std::rc::Rc;
 
@@ -33,6 +34,10 @@ pub enum Value {
     /// `quoted(s)`.
     Quoted(Rc<str>),
     Target(Rc<Target>),
+    /// A stream file a custom target's command reads, made by
+    /// `stream_file(path)`: the path relative to the root build file's
+    /// directory, or absolute.
+    StreamFile(Rc<Path>),
     Function(&'static Builtin),
     Method(Rc<Method>),
 }
@@ -54,6 +59,7 @@ pub enum Type {
     Dict,
     Quoted,
     Target,
+    StreamFile,
     Function,
     Method,
 }
@@ -69,6 +75,7 @@ impl Type {
             Type::Dict => "dict",
             Type::Quoted => "quoted",
             Type::Target => "target",
+            Type::StreamFile => "stream_file",
             Type::Function => "function",
             Type::Method => "method",
         }
@@ -100,6 +107,7 @@ impl Value {
             Value::Dict(_) => Type::Dict,
             Value::Quoted(_) => Type::Quoted,
             Value::Target(_) => Type::Target,
+            Value::StreamFile(_) => Type::StreamFile,
             Value::Function(_) => Type::Function,
             Value::Method(_) => Type::Method,
         }
@@ -115,7 +123,7 @@ impl Value {
             Value::Str(s) | Value::Quoted(s) => !s.is_empty(),
             Value::Array(items) => !items.is_empty(),
             Value::Dict(entries) => !entries.is_empty(),
-            Value::Target(_) | Value::Function(_) | Value::Method(_) => true,
+            Value::Target(_) | Value::StreamFile(_) | Value::Function(_) | Value::Method(_) => true,
         }
     }
 
@@ -140,6 +148,7 @@ impl PartialEq for Value {
             (Value::Dict(a), Value::Dict(b)) => a == b,
             (Value::Quoted(a), Value::Quoted(b)) => a == b,
             (Value::Target(a), Value::Target(b)) => Rc::ptr_eq(a, b),
+            (Value::StreamFile(a), Value::StreamFile(b)) => a == b,
             (Value::Function(a), Value::Function(b)) => ptr::eq(*a, *b),
             (Value::Method(a), Value::Method(b)) => {
                 ptr::eq(a.builtin, b.builtin) && a.receiver == b.receiver
@@ -189,6 +198,7 @@ impl fmt::Display for Repr<'_> {
             }
             Value::Quoted(s) => write!(f, "quoted({s:?})"),
             Value::Target(target) => write!(f, "<{target}>"),
+            Value::StreamFile(path) => write!(f, "stream_file({:?})", path.display().to_string()),
             Value::Function(builtin) => write!(f, "<function {}>", builtin.name),
             Value::Method(method) => {
                 write!(

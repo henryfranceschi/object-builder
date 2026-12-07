@@ -209,6 +209,7 @@ fn describe(value: &Value) -> &'static str {
             TargetKind::BoundProgram => "bound_program target",
             TargetKind::Command => "command target",
             TargetKind::DisplayFile => "display_file target",
+            TargetKind::CustomTarget => "custom_target target",
         },
         (_, ty) => ty.as_str(),
     }
