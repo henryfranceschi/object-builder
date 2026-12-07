@@ -357,7 +357,6 @@ pub static FUNCTIONS: &[Builtin] = &[
         .params(&[
             Field::required("name", STR),
             Field::required("command", STR),
-            Field::optional("parameters", target::PARAMETERS),
         ])
         .keywords(target::CUSTOM_TARGET_KEYWORDS),
     Builtin::new("stream_file", target::stream_file).params(&[Field::required("path", STR)]),

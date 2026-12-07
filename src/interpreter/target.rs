@@ -165,7 +165,8 @@ pub struct CustomTarget {
     /// The type of object the command creates, uppercased, as in `*FILE`,
     /// or `None` for an action, which creates none.
     pub creates: Option<Rc<str>>,
-    /// What the command uses besides what its parameters name.
+    /// Everything the command uses, in order, each once: targets and
+    /// stream files, which are all the parameters can name.
     pub inputs: Vec<Argument>,
 }
 
@@ -186,11 +187,12 @@ pub enum Argument {
 }
 
 impl Argument {
-    /// The targets and stream files the value names, in order.
-    pub fn visit(&self, f: &mut impl FnMut(&Argument)) {
-        match self {
-            Argument::List(items) => items.iter().for_each(|item| item.visit(f)),
-            other => f(other),
+    /// Whether both are the same target or stream file.
+    fn same_input(&self, other: &Argument) -> bool {
+        match (self, other) {
+            (Argument::Target(a), Argument::Target(b)) => Rc::ptr_eq(a, b),
+            (Argument::StreamFile(a), Argument::StreamFile(b)) => a == b,
+            _ => false,
         }
     }
 }
@@ -490,6 +492,7 @@ pub const PARAMETERS: Schema = Schema::Map(&Schema::Named(
 
 pub const CUSTOM_TARGET_KEYWORDS: &[Field] = &[
     LIBRARY,
+    Field::optional("parameters", PARAMETERS),
     Field::optional("creates", STR),
     Field::optional(
         "inputs",
@@ -806,16 +809,19 @@ pub fn define_display_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, R
     Ok(Value::Target(target))
 }
 
-/// `custom_target(name, command, parameters, library =, creates =, inputs =)`:
+/// `custom_target(name, command, inputs =, parameters =, library =, creates =)`:
 /// runs any CL command, for what the build has no builtin for, such as SQL
 /// scripts with RUNSQLSTM.
 ///
-/// `parameters` are written like `options`, except that a target is
-/// written as its qualified name, and `stream_file(path)` as the file's
-/// absolute path. Both are inputs of the command, which runs again when
-/// they change; `inputs` adds what the command uses without naming it. As
-/// for compiles, a file counts as changed when its record formats do, and
-/// a service program when its signatures do.
+/// `inputs` lists everything the command uses: targets, and stream files
+/// made with `stream_file(path)`. The command runs again when they change;
+/// as for compiles, a file counts as changed when its record formats do,
+/// and a service program when its signatures do.
+///
+/// `parameters` are written like `options`, except that they can name the
+/// inputs: a target is written as its qualified name, and a stream file as
+/// its absolute path. Naming anything not in `inputs` is an error, so that
+/// what the target depends on is always visible in one place.
 ///
 /// With `creates`, the command creates the object `name` of that type, in
 /// `library`, which other targets can use; it should create it again
@@ -837,29 +843,6 @@ pub fn define_custom_target(ctx: &mut Context<'_>, args: Args) -> Result<Value, 
             ),
         )
     })?;
-
-    let mut params: Vec<(Rc<str>, Argument)> = Vec::new();
-    if let Some(arg) = args.get(2) {
-        let Value::Dict(entries) = &arg.node else {
-            unreachable!(
-                "the signature should guarantee a dict, found {}",
-                arg.node.ty()
-            );
-        };
-        let invalid = |message| invalid(arg.span, message);
-        for (key, value) in entries.iter() {
-            let param = cl::param_name(key)
-                .map_err(|why| invalid(format!("`{key}` is not a CL parameter name: {why}")))?;
-            let value = argument(value)
-                .map_err(|why| invalid(format!("invalid value for `{param}`: {why}")))?;
-            if params.iter().any(|(p, _)| *p == param) {
-                return Err(invalid(format!(
-                    "`{param}` is given more than once (parameter names ignore case)"
-                )));
-            }
-            params.push((param, value));
-        }
-    }
 
     let creates = args
         .keyword("creates")
@@ -884,25 +867,54 @@ pub fn define_custom_target(ctx: &mut Context<'_>, args: Args) -> Result<Value, 
         })
         .transpose()?;
 
-    let inputs = match args.keyword("inputs") {
-        Some(arg) => {
-            let Value::Array(items) = &arg.node else {
-                unreachable!(
-                    "the signature should guarantee an array, found {}",
-                    arg.node.ty()
-                );
+    // Everything the command uses is listed here, so the call shows what
+    // the target depends on; parameters can only name what is.
+    let mut inputs: Vec<Argument> = Vec::new();
+    if let Some(arg) = args.keyword("inputs") {
+        let Value::Array(items) = &arg.node else {
+            unreachable!(
+                "the signature should guarantee an array, found {}",
+                arg.node.ty()
+            );
+        };
+        for item in items.iter() {
+            let input = match item {
+                Value::Target(target) => Argument::Target(target.clone()),
+                Value::StreamFile(path) => Argument::StreamFile(path.clone()),
+                other => unreachable!("the signature allows no {} inputs", other.ty()),
             };
-            items
-                .iter()
-                .map(|item| match item {
-                    Value::Target(target) => Argument::Target(target.clone()),
-                    Value::StreamFile(path) => Argument::StreamFile(path.clone()),
-                    other => unreachable!("the signature allows no {} inputs", other.ty()),
-                })
-                .collect()
+            if inputs.iter().any(|i| i.same_input(&input)) {
+                return Err(invalid(
+                    arg.span,
+                    format!("{} is given more than once", item.repr()),
+                ));
+            }
+            inputs.push(input);
         }
-        None => Vec::new(),
-    };
+    }
+
+    let mut params: Vec<(Rc<str>, Argument)> = Vec::new();
+    if let Some(arg) = args.keyword("parameters") {
+        let Value::Dict(entries) = &arg.node else {
+            unreachable!(
+                "the signature should guarantee a dict, found {}",
+                arg.node.ty()
+            );
+        };
+        let invalid = |message| invalid(arg.span, message);
+        for (key, value) in entries.iter() {
+            let param = cl::param_name(key)
+                .map_err(|why| invalid(format!("`{key}` is not a CL parameter name: {why}")))?;
+            let value = argument(value, &inputs)
+                .map_err(|why| invalid(format!("invalid value for `{param}`: {why}")))?;
+            if params.iter().any(|(p, _)| *p == param) {
+                return Err(invalid(format!(
+                    "`{param}` is given more than once (parameter names ignore case)"
+                )));
+            }
+            params.push((param, value));
+        }
+    }
 
     let target = ctx.build.define(Target {
         name,
@@ -1243,22 +1255,36 @@ fn options(arg: &Spanned<Value>, command: &Command) -> Result<Options, RuntimeEr
     Ok(options)
 }
 
-/// A custom target's parameter value.
-fn argument(value: &Value) -> Result<Argument, String> {
-    match value {
-        Value::Target(target) if target.object_type().is_none() => Err(format!(
-            "{target} is an action, which creates no object to name; list it in `inputs` instead"
-        )),
-        Value::Target(target) => Ok(Argument::Target(target.clone())),
-        Value::StreamFile(path) => Ok(Argument::StreamFile(path.clone())),
-        Value::Array(items) if items.is_empty() => Err("a list can't be empty".to_owned()),
-        Value::Array(items) => items
-            .iter()
-            .map(argument)
-            .collect::<Result<_, _>>()
-            .map(Argument::List),
-        other => cl_value(other).map(Argument::Value),
+/// A custom target's parameter value. The targets and stream files it
+/// names must be among `inputs`.
+fn argument(value: &Value, inputs: &[Argument]) -> Result<Argument, String> {
+    let argument = match value {
+        Value::Target(target) => Argument::Target(target.clone()),
+        Value::StreamFile(path) => Argument::StreamFile(path.clone()),
+        Value::Array(items) if items.is_empty() => return Err("a list can't be empty".to_owned()),
+        Value::Array(items) => {
+            return items
+                .iter()
+                .map(|item| argument(item, inputs))
+                .collect::<Result<_, _>>()
+                .map(Argument::List);
+        }
+        other => return cl_value(other).map(Argument::Value),
+    };
+    if !inputs.iter().any(|input| input.same_input(&argument)) {
+        return Err(format!(
+            "{} isn't in `inputs`: list everything the command uses there",
+            value.repr()
+        ));
     }
+    if let Value::Target(target) = value
+        && target.object_type().is_none()
+    {
+        return Err(format!(
+            "{target} is an action, which creates no object to name"
+        ));
+    }
+    Ok(argument)
 }
 
 fn cl_value(value: &Value) -> Result<ClValue, String> {
@@ -1841,25 +1867,44 @@ mod tests {
             "`file` is not an object type: it should look like `*FILE`"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", {"a": 1, "A": 2});"#),
+            error(r#"custom_target("t", "x", parameters = {"a": 1, "A": 2});"#),
             "`A` is given more than once (parameter names ignore case)"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", {"text": "two words"});"#),
+            error(r#"custom_target("t", "x", parameters = {"text": "two words"});"#),
             "invalid value for `TEXT`: \"two words\" contains whitespace; use quoted(...) for text, \
              or an array for a list"
         );
         assert_eq!(
-            error(r#"a = custom_target("a", "x"); custom_target("t", "x", {"obj": a});"#),
-            "invalid value for `OBJ`: custom_target A is an action, which creates no object to \
-             name; list it in `inputs` instead"
+            error(
+                r#"a = custom_target("a", "x");
+                   custom_target("t", "x", inputs = [a], parameters = {"obj": a});"#
+            ),
+            "invalid value for `OBJ`: custom_target A is an action, which creates no object to name"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", {"obj": [[]]});"#),
+            error(
+                r#"m = module("m", "m.rpgle", library = "l");
+                   custom_target("t", "x", parameters = {"obj": [m]});"#
+            ),
+            "invalid value for `OBJ`: <module L/M> isn't in `inputs`: list everything the \
+             command uses there"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", parameters = {"f": stream_file("a.sql")});"#),
+            "invalid value for `F`: stream_file(\"a.sql\") isn't in `inputs`: list everything \
+             the command uses there"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", inputs = [stream_file("a"), stream_file("./a")]);"#),
+            "stream_file(\"a\") is given more than once"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", parameters = {"obj": [[]]});"#),
             "invalid value for `OBJ`: a list can't be empty"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", {"obj": {}});"#),
+            error(r#"custom_target("t", "x", parameters = {"obj": {}});"#),
             "`custom_target` expects `parameters[\"obj\"]` to be parameter value, found dict"
         );
         assert_eq!(

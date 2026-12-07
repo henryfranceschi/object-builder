@@ -546,8 +546,11 @@ mod tests {
     fn custom_target() {
         let ninja = generate_src(
             r#"defaults(library = "l");
-               t = custom_target("t", "runsqlstm", {"srcstmf": stream_file("t.sql")}, creates = "*file");
-               g = custom_target("grant", "grtobjaut", {"obj": t, "objtype": "*file"});
+               sql = stream_file("t.sql");
+               t = custom_target("t", "runsqlstm", inputs = [sql], parameters = {"srcstmf": sql},
+                                 creates = "*file");
+               g = custom_target("grant", "grtobjaut", inputs = [t],
+                                 parameters = {"obj": t, "objtype": "*file"});
                custom_target("after", "dspobjd", inputs = [g]);
                program("p", "p.sqlrpgle", files = [t]);"#,
         )

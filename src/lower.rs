@@ -595,31 +595,17 @@ impl<'a> Lowering<'a> {
         custom: &CustomTarget,
         output: Output,
     ) -> Option<Step> {
+        // The definition checked that each is given once.
         let mut inputs = Vec::new();
         let mut stream_files = Vec::new();
-        let mut failed = false;
-        let mut add = |argument: &Argument| match argument {
-            Argument::Target(used) => match self.indices.get(&Rc::as_ptr(used)) {
-                Some(input) if !inputs.contains(input) => inputs.push(*input),
-                Some(_) => {}
-                None => failed = true,
-            },
-            Argument::StreamFile(path) => {
-                let path = self.source_dir.join(path);
-                if !stream_files.contains(&path) {
-                    stream_files.push(path);
+        for input in &custom.inputs {
+            match input {
+                Argument::Target(used) => inputs.push(*self.indices.get(&Rc::as_ptr(used))?),
+                Argument::StreamFile(path) => stream_files.push(self.source_dir.join(path)),
+                Argument::Value(_) | Argument::List(_) => {
+                    unreachable!("inputs are targets and stream files")
                 }
             }
-            Argument::Value(_) | Argument::List(_) => {}
-        };
-        for (_, value) in &custom.params {
-            value.visit(&mut add);
-        }
-        for input in &custom.inputs {
-            input.visit(&mut add);
-        }
-        if failed {
-            return None;
         }
         let params = custom
             .params
@@ -1287,16 +1273,18 @@ mod tests {
         let graph = lower_src(
             r#"defaults(library = "l");
                srv = external_service_program("util", library = "vendor");
+               sql = stream_file("sql/./customers.sql");
                table = custom_target("customers", "runsqlstm",
-                   {"srcstmf": stream_file("sql/./customers.sql"), "commit": "*none",
-                    "dftrdbcol": "l"},
+                   inputs = [sql],
+                   parameters = {"srcstmf": sql, "commit": "*none", "dftrdbcol": "l"},
                    creates = "*file");
                custom_target("counter", "CRTDTAARA",
-                   {"dtaara": "counter", "type": "*dec", "len": [15, 0]},
+                   parameters = {"dtaara": "counter", "type": "*dec", "len": [15, 0]},
                    creates = "*DTAARA", library = "data");
                grant = custom_target("grant", "grtobjaut",
-                   {"obj": [srv, table], "objtype": "*srvpgm", "user": "rsmusers", "aut": "*use"},
-                   inputs = [stream_file("grants.txt"), table]);
+                   inputs = [srv, stream_file("grants.txt"), table],
+                   parameters = {"obj": [srv, table], "objtype": "*srvpgm", "user": "rsmusers",
+                                 "aut": "*use"});
                custom_target("after", "dspobjd", inputs = [grant]);
                module("m", "m.sqlrpgle", files = [table]);"#,
         )
@@ -1332,7 +1320,7 @@ mod tests {
             [Path::new("/home/me/proj/sql/customers.sql")]
         );
         assert!(table.inputs.is_empty());
-        // Each input once, in the order named.
+        // In the order given.
         assert_eq!(grant.inputs, [Input::External(0), Input::Step(0)]);
         assert_eq!(grant.stream_files, [Path::new("/home/me/proj/grants.txt")]);
         assert_eq!(after.inputs, [Input::Step(2)]);
