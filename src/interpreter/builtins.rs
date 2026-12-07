@@ -10,6 +10,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use super::error::RuntimeError;
+use super::option::{self, Options};
 use super::schema::{ANY, Field, Mismatch, NUM, PathSegment, STR, Schema};
 use super::target::{self, Build, ScopeId};
 use super::value::{Dict, Type, Value, to_index};
@@ -244,6 +245,7 @@ impl fmt::Display for Arity {
 pub struct Context<'a> {
     pub out: &'a mut dyn Write,
     pub build: &'a mut Build,
+    pub options: &'a mut Options,
     /// The scope of the build file being run.
     pub scope: ScopeId,
 }
@@ -319,6 +321,9 @@ fn unchecked(expected: Type, found: &Value) -> ! {
 pub static FUNCTIONS: &[Builtin] = &[
     Builtin::new("println", println).rest(Field::optional("values", ANY)),
     Builtin::new("quoted", quoted).params(&[Field::required("text", STR)]),
+    Builtin::new("option", option::option)
+        .params(&[Field::required("name", STR)])
+        .keywords(option::OPTION_KEYWORDS),
     Builtin::new("module", target::define_module)
         .params(&[Field::required("name", STR), Field::required("source", STR)])
         .keywords(target::MODULE_KEYWORDS),

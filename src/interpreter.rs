@@ -2,6 +2,7 @@
 
 pub mod builtins;
 mod error;
+pub mod option;
 pub mod schema;
 pub mod target;
 mod value;
@@ -13,6 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 pub use error::RuntimeError;
+pub use option::{Declared, Options};
 pub use target::{Build, Scope, ScopeId, Target};
 pub use value::{Dict, Method, Type, Value};
 
@@ -47,6 +49,7 @@ pub struct Interpreter<W> {
     sources: Sources,
     /// The `subdir` call that included each directory, relative to `root`.
     subdirs: HashMap<PathBuf, Span>,
+    options: Options,
     out: W,
 }
 
@@ -62,6 +65,7 @@ impl<W: Write> Interpreter<W> {
             read: Box::new(|path| std::fs::read_to_string(path)),
             sources: Sources::new(),
             subdirs: HashMap::new(),
+            options: Options::default(),
             out,
         }
     }
@@ -80,6 +84,20 @@ impl<W: Write> Interpreter<W> {
             read: Box::new(read),
             ..self
         }
+    }
+
+    /// Sets the build options given.
+    pub fn with_options(self, options: Options) -> Self {
+        Self { options, ..self }
+    }
+
+    /// The build options given, and those declared so far.
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    pub fn into_options(self) -> Options {
+        self.options
     }
 
     /// Runs `ast` as the root build file, stopping at the first error.
@@ -343,6 +361,7 @@ impl<W: Write> Interpreter<W> {
                 let mut ctx = Context {
                     out: &mut self.out,
                     build: &mut self.build,
+                    options: &mut self.options,
                     scope: self.scope,
                 };
                 call(&mut ctx, args)

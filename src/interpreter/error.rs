@@ -105,6 +105,12 @@ pub enum RuntimeError {
         message: String,
         span: Span,
     },
+    /// An option declared by more than one call to `option`.
+    DuplicateOption {
+        name: String,
+        span: Span,
+        first: Span,
+    },
     /// A directory included by more than one call to `subdir`.
     DuplicateSubdir {
         dir: String,
@@ -141,6 +147,7 @@ impl RuntimeError {
             | Self::ArgumentMismatch { span, .. }
             | Self::UnknownKeyword { span, .. }
             | Self::DuplicateKeyword { span, .. }
+            | Self::DuplicateOption { span, .. }
             | Self::DuplicateSubdir { span, .. }
             | Self::SyntaxErrors { span, .. }
             | Self::InvalidAssignTarget { span }
@@ -233,6 +240,7 @@ impl fmt::Display for RuntimeError {
             Self::DuplicateDefault { keyword, .. } => {
                 write!(f, "the default `{keyword}` is already set")
             }
+            Self::DuplicateOption { name, .. } => write!(f, "option `{name}` is already declared"),
             Self::DuplicateSubdir { dir, .. } => write!(f, "`{dir}` is already included"),
             Self::SyntaxErrors { path, .. } => write!(f, "`{path}` has syntax errors"),
             Self::InvalidArgument { message, .. } | Self::Io { message, .. } => {
@@ -267,6 +275,9 @@ impl From<RuntimeError> for Diagnostic {
             }
             RuntimeError::DuplicateDefault { first, .. } => {
                 diagnostic.with_label(first, "first set here")
+            }
+            RuntimeError::DuplicateOption { first, .. } => {
+                diagnostic.with_label(first, "first declared here")
             }
             RuntimeError::DuplicateSubdir { first, .. } => {
                 diagnostic.with_label(first, "first included here")
