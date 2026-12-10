@@ -38,16 +38,31 @@ fn read(object: &str) -> Result<Vec<(String, String)>, String> {
         .map_err(|err| format!("`{object}` is not a qualified name: {err}"))?;
     let error =
         |err: ibmi::api::Error| format!("can't read the record formats of `{object}`: {err}");
-    // `describe` lists the formats without their level identifiers, which
-    // come with each format's fields.
-    let file = ibmi::dspf::describe(&name).map_err(error)?;
-    file.formats
-        .iter()
-        .map(|info| {
-            let format = ibmi::dspf::record_format(&file.file, &info.name).map_err(error)?;
-            Ok((format.name.to_string(), format.level_id))
-        })
-        .collect()
+    // A display file's formats come from different APIs than a database
+    // file's, such as an SQL table created by a custom target.
+    let object = ibmi::object::describe(&name, ibmi::object::ObjectType::File).map_err(error)?;
+    if object.attribute.as_deref() == Some("DSPF") {
+        // `describe` lists the formats without their level identifiers,
+        // which come with each format's fields.
+        let file = ibmi::dspf::describe(&name).map_err(error)?;
+        file.formats
+            .iter()
+            .map(|info| {
+                let format = ibmi::dspf::record_format(&file.file, &info.name).map_err(error)?;
+                Ok((format.name.to_string(), format.level_id))
+            })
+            .collect()
+    } else {
+        let file = ibmi::file::describe(&name).map_err(error)?;
+        file.formats
+            .iter()
+            .map(|info| {
+                let format =
+                    ibmi::file::record_format(&file.file, Some(&info.name)).map_err(error)?;
+                Ok((format.name.to_string(), format.level_id))
+            })
+            .collect()
+    }
 }
 
 #[cfg(not(target_os = "aix"))]
