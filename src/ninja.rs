@@ -568,6 +568,26 @@ mod tests {
         assert!(!ninja.contains("stamps/L/UNUSED."));
     }
 
+    /// A display file that refers to fields of a table is created after it,
+    /// and again when its record formats change; it waits for an action
+    /// without being created again when the action runs.
+    #[test]
+    fn display_file_files_and_after() {
+        let ninja = generate_src(
+            r#"defaults(library = "l");
+               sql = stream_file("t.sql");
+               t = custom_target("t", "runsqlstm", inputs = [sql], parameters = {"srcstmf": sql},
+                                 outputs = [object("t", "file")]);
+               v = custom_action("views", "runsqlstm", inputs = [t]);
+               display_file("d", "d.dspf", files = [t], after = [v]);"#,
+        )
+        .unwrap();
+        assert!(ninja.contains(
+            "\nbuild /QSYS.LIB/L.LIB/D.FILE: compile /proj/d.dspf stamps/L/T.FILE.fmt \
+             || actions/L/VIEWS\n"
+        ));
+    }
+
     #[test]
     fn custom_target() {
         let ninja = generate_src(

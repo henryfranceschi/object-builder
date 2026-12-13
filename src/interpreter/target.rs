@@ -165,6 +165,12 @@ pub struct DisplayFile {
     pub source: Rc<str>,
     /// Parameters for CRTDSPF.
     pub options: Options,
+    /// The files its fields refer to (`REF`, `REFFLD`), so the build
+    /// creates it after them and again when their record formats change.
+    pub files: Vec<ObjectRef>,
+    /// Actions to run before creating it, such as SQL scripts creating the
+    /// files it refers to. Running them again doesn't create it again.
+    pub after: Vec<Rc<Target>>,
 }
 
 /// Any CL command the build has no builtin for, such as RUNSQLSTM: a custom
@@ -593,7 +599,8 @@ pub const COMMAND_KEYWORDS: &[Field] = &[
     Field::optional("options", OPTIONS),
 ];
 
-pub const DISPLAY_FILE_KEYWORDS: &[Field] = &[LIBRARY, Field::optional("options", OPTIONS)];
+pub const DISPLAY_FILE_KEYWORDS: &[Field] =
+    &[LIBRARY, FILES, AFTER, Field::optional("options", OPTIONS)];
 
 const ARGUMENT_SCALAR: Schema = Schema::Union(&[
     STR,
@@ -929,8 +936,8 @@ pub fn define_command(ctx: &mut Context<'_>, args: Args) -> Result<Value, Runtim
     Ok(Value::Target(target))
 }
 
-/// `display_file(name, source, library =, options =)`: a display file
-/// created from a DDS source file by CRTDSPF.
+/// `display_file(name, source, library =, files =, after =, options =)`: a
+/// display file created from a DDS source file by CRTDSPF.
 ///
 /// Modules and programs that use it name it in `files`. They are compiled
 /// again only when its record formats change, as that is what a program
@@ -939,8 +946,9 @@ pub fn define_command(ctx: &mut Context<'_>, args: Args) -> Result<Value, Runtim
 ///
 /// CRTDSPF can't read a stream file, so the build copies the source to a
 /// member in QTEMP first. References to fields of other files (`REF`,
-/// `REFFLD`) are resolved through the library list, and changes to those
-/// files don't create the display file again.
+/// `REFFLD`) are resolved through the library list. `files` and `after` work
+/// as for `module`: the files referred to are listed in `files`, so that it
+/// is created after them and again when their record formats change.
 pub fn define_display_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     let target = ctx.build.define(Target {
         name: object_name(&args.positional[0])?,
@@ -948,6 +956,8 @@ pub fn define_display_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, R
         definition: Definition::DisplayFile(DisplayFile {
             source: path(&args.positional[1])?,
             options: keyword_options(&args, "options", &cl::CRTDSPF)?,
+            files: files(&args)?,
+            after: after(&args, COMPILE_AFTER_HINT)?,
         }),
         scope: ctx.scope,
         span: args.span,
@@ -2199,8 +2209,11 @@ mod tests {
             "`module` expects `after[0]` to be custom_action, found display_file target"
         );
         assert_eq!(
-            error(r#"a = custom_action("a", "x"); display_file("d", "d.dspf", after = [a]);"#),
-            "`display_file` has no keyword argument `after`"
+            error(
+                r#"a = custom_action("a", "x"); p = program("p", "p.rpgle");
+                   command("c", "c.cmd", program = p, after = [a]);"#
+            ),
+            "`command` has no keyword argument `after`"
         );
     }
 
@@ -2316,8 +2329,23 @@ mod tests {
             "`module` expects `files[0]` to be display_file, custom_target or output, found module target"
         );
         assert_eq!(
-            error(r#"display_file("d", "d.dspf", files = []);"#),
-            "`display_file` has no keyword argument `files`"
+            error(
+                r#"t = custom_target("t", "crtdtaara", outputs = [object("t", "dtaara")]);
+                   display_file("d", "d.dspf", files = [t]);"#
+            ),
+            "custom_target T creates no file: its outputs need one, such as object(\"t\", \"file\")"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "runsqlstm", outputs = [object("t", "file")]);
+                   display_file("d", "d.dspf", after = [t]);"#
+            ),
+            "custom_target T creates objects, so it can't be in `after`, which is for actions: \
+             name the files it creates in `files`"
+        );
+        assert_eq!(
+            error(r#"external_module("m", library = "l", files = []);"#),
+            "`external_module` has no keyword argument `files`"
         );
         assert_eq!(
             error(r#"d = display_file("d", "d.dspf"); defaults(files = [d]);"#),

@@ -557,6 +557,8 @@ impl<'a> Lowering<'a> {
                     param("SRCFILE", raw(&format!("{}/{}", member.lib, member.file))),
                     param("SRCMBR", raw(&member.name)),
                 ];
+                let inputs = self.objects(&file.files)?;
+                let order_only = self.targets(&file.after)?;
                 params.extend(self.options(
                     target.scope,
                     &cl::CRTDSPF,
@@ -580,8 +582,8 @@ impl<'a> Lowering<'a> {
                     source: Some(source),
                     source_member: Some(member),
                     stream_files: Vec::new(),
-                    inputs: Vec::new(),
-                    order_only: Vec::new(),
+                    inputs,
+                    order_only,
                     span: target.span,
                 }
             }
