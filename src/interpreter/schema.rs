@@ -210,6 +210,7 @@ fn describe(value: &Value) -> &'static str {
             TargetKind::Command => "command target",
             TargetKind::DisplayFile => "display_file target",
             TargetKind::CustomTarget => "custom_target target",
+            TargetKind::CustomAction => "custom_action target",
         },
         (_, ty) => ty.as_str(),
     }

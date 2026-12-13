@@ -7,6 +7,8 @@
 //! override its includer's in the same way. Each target becomes one step,
 //! which runs one complete CL command.
 
+pub use crate::cl::ObjectType;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ use std::rc::Rc;
 
 use crate::cl::{self, ClValue, Command, Language, Options};
 use crate::diagnostic::Diagnostic;
-use crate::interpreter::target::{Argument, CustomTarget, Definition, Target, TargetKind};
+use crate::interpreter::target::{Argument, Custom, Definition, ObjectRef, Target, TargetKind};
 use crate::interpreter::{Build, ScopeId};
 use crate::source::Span;
 
@@ -49,29 +51,27 @@ pub struct External {
     pub span: Span,
 }
 
-/// What a step uses: the object of another step, or an external one.
+/// What a step uses: the objects of another step, one of them, or an
+/// external object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
-    /// An index into [`Graph::steps`].
+    /// Every object of a step, or an action: an index into
+    /// [`Graph::steps`].
     Step(usize),
+    /// One of the objects of a step: indices into [`Graph::steps`] and the
+    /// step's objects.
+    Object(usize, usize),
     /// An index into [`Graph::externals`].
     External(usize),
 }
 
-impl Graph {
-    /// What `input` names: a step's output or an external object.
-    pub fn output(&self, input: Input) -> Output {
-        match input {
-            Input::Step(i) => self.steps[i].output.clone(),
-            Input::External(i) => Output::Object(self.externals[i].object.clone()),
-        }
-    }
-}
-
-/// Running one CL command, which creates one object or, for an action,
-/// none.
+/// Running one CL command, which creates objects or, for an action, none.
 #[derive(Debug)]
 pub struct Step {
+    /// The target's name, which for a builtin is its object's.
+    pub name: Rc<str>,
+    /// The target's library, the current library while the command runs.
+    pub lib: Rc<str>,
     pub output: Output,
     pub command: Invocation,
     /// The source stream file the command reads, if any: the source a
@@ -86,107 +86,55 @@ pub struct Step {
     pub stream_files: Vec<PathBuf>,
     /// The objects this one uses, in the order the command names them.
     pub inputs: Vec<Input>,
-    /// Objects that must exist before this one is created, but whose
-    /// changes don't affect it, such as the programs a command names.
+    /// What must exist or have run before this, but whose changes don't
+    /// affect it, such as the programs a command names, or actions in
+    /// `after`.
     pub order_only: Vec<Input>,
     /// The member the compiler writes events to, if the command compiles:
     /// the build reads it for included files and diagnostics.
     pub events: Option<Member>,
+    /// Whether the build checks that the command created or changed each of
+    /// its objects, for a command it doesn't know: a custom target's.
+    pub check_outputs: bool,
     /// The target's definition in the build file.
     pub span: Span,
 }
 
-/// The type of an object the build creates. Those the build treats
-/// specially have a variant of their own.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ObjectType {
-    Module,
-    Program,
-    ServiceProgram,
-    Command,
-    File,
-    /// Any other type, as in `*DTAARA`, uppercased.
-    Other(Rc<str>),
-}
-
-impl ObjectType {
-    /// The type named `ty`, as in `*FILE`, which must be uppercase.
-    pub fn new(ty: &str) -> Self {
-        match ty {
-            "*MODULE" => ObjectType::Module,
-            "*PGM" => ObjectType::Program,
-            "*SRVPGM" => ObjectType::ServiceProgram,
-            "*CMD" => ObjectType::Command,
-            "*FILE" => ObjectType::File,
-            other => ObjectType::Other(other.into()),
+impl Step {
+    /// The objects the step creates: one for a builtin, those a custom
+    /// target lists, and none for an action.
+    pub fn objects(&self) -> &[Object] {
+        match &self.output {
+            Output::Objects(objects) => objects,
+            Output::Action => &[],
         }
     }
 
-    /// The object type, as in `*MODULE`.
-    pub fn as_str(&self) -> &str {
-        match self {
-            ObjectType::Module => "*MODULE",
-            ObjectType::Program => "*PGM",
-            ObjectType::ServiceProgram => "*SRVPGM",
-            ObjectType::Command => "*CMD",
-            ObjectType::File => "*FILE",
-            ObjectType::Other(ty) => ty,
-        }
-    }
-
-    /// The extension of the object in IFS paths, as in `X.MODULE`.
-    fn extension(&self) -> &str {
-        &self.as_str()[1..]
-    }
-}
-
-/// What a step makes: an object, or for an action that creates none, a
-/// stamp file that `ob step` writes when the command succeeds, so ninja can
-/// tell when it last ran.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Output {
-    Object(Object),
-    Action {
-        /// The current library the command runs with.
-        lib: Rc<str>,
-        name: Rc<str>,
-    },
-}
-
-impl Output {
-    /// The path ninja knows the output by: the object's IFS path, or the
+    /// The paths ninja knows the outputs by: the objects' IFS paths, or the
     /// action's stamp file, relative to the build directory.
-    pub fn path(&self) -> String {
-        match self {
-            Output::Object(object) => object.path(),
-            Output::Action { lib, name } => format!("actions/{lib}/{name}"),
-        }
-    }
-
-    /// The library of the object, or the one the action runs with.
-    pub fn lib(&self) -> &Rc<str> {
-        match self {
-            Output::Object(object) => &object.lib,
-            Output::Action { lib, .. } => lib,
-        }
-    }
-
-    pub fn object(&self) -> Option<&Object> {
-        match self {
-            Output::Object(object) => Some(object),
-            Output::Action { .. } => None,
+    pub fn paths(&self) -> Vec<String> {
+        match &self.output {
+            Output::Objects(objects) => objects.iter().map(Object::path).collect(),
+            Output::Action => vec![format!("actions/{}/{}", self.lib, self.name)],
         }
     }
 }
 
-/// Displays the qualified name, e.g. `PWLIB/PW_SRV`.
-impl fmt::Display for Output {
+/// Displays the target's qualified name, e.g. `PWLIB/PW_SRV`.
+impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Output::Object(object) => object.fmt(f),
-            Output::Action { lib, name } => write!(f, "{lib}/{name}"),
-        }
+        write!(f, "{}/{}", self.lib, self.name)
     }
+}
+
+/// What a step makes: objects, or for an action that creates none, a stamp
+/// file that `ob step` writes when the command succeeds, so ninja can tell
+/// when it last ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    /// At least one.
+    Objects(Vec<Object>),
+    Action,
 }
 
 /// An object in a library.
@@ -209,7 +157,7 @@ impl Object {
     }
 
     /// The qualified name, as CL takes it.
-    fn qualified(&self) -> ClValue {
+    pub fn qualified(&self) -> ClValue {
         ClValue::Raw(self.to_string().into())
     }
 
@@ -311,6 +259,14 @@ pub fn lower(build: &Build, source_dir: &Path) -> Result<Graph, Vec<Diagnostic>>
     })
 }
 
+/// What can only be defined once.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Defined {
+    Object(Object),
+    /// A custom target or action, by its library and name.
+    Custom(Rc<str>, Rc<str>),
+}
+
 struct Lowering<'a> {
     build: &'a Build,
     source_dir: &'a Path,
@@ -321,42 +277,91 @@ struct Lowering<'a> {
     /// The step or external object of each target lowered so far, by
     /// address.
     indices: HashMap<*const Target, Input>,
-    /// The definition of each object, to reject duplicates that only show
-    /// once the default library is applied.
-    defined: HashMap<Output, Span>,
+    /// The definition of each object, and each custom target and action, to
+    /// reject duplicates that only show once the default library is applied.
+    defined: HashMap<Defined, Span>,
     errors: Vec<Diagnostic>,
 }
 
 impl<'a> Lowering<'a> {
     fn target(&mut self, target: &Rc<Target>) {
-        let Some(output) = self.output(target) else {
+        let Some(lib) = self.library(target) else {
             return;
         };
-        if let Some(&first) = self.defined.get(&output) {
-            self.errors.push(
-                Diagnostic::error(
-                    target.span,
-                    format!(
-                        "{} `{output}` is already defined (with the default library)",
-                        target.kind()
-                    ),
-                )
-                .with_label(first, "first defined here"),
-            );
-            return;
+        let objects: Vec<Object> = match target.object_type() {
+            Some(ty) => vec![Object {
+                lib: lib.clone(),
+                name: target.name.clone(),
+                ty,
+            }],
+            None => target
+                .outputs()
+                .iter()
+                .map(|output| Object {
+                    lib: output.lib.clone().unwrap_or_else(|| lib.clone()),
+                    name: output.name.clone(),
+                    ty: output.ty,
+                })
+                .collect(),
+        };
+        // Each key, with its name and what it is in messages.
+        let mut keys: Vec<(Defined, String, &str)> = Vec::new();
+        if target.object_type().is_none() {
+            keys.push((
+                Defined::Custom(lib.clone(), target.name.clone()),
+                format!("{lib}/{}", target.name),
+                target.kind().as_str(),
+            ));
         }
-        self.defined.insert(output.clone(), target.span);
-
-        if let Definition::CustomTarget(custom) = &target.definition {
-            if let Some(step) = self.custom_target(target, custom, output) {
-                self.push(target, step);
+        for object in &objects {
+            let what = match target.object_type() {
+                Some(_) => target.kind().as_str(),
+                None => object.ty.word(),
+            };
+            keys.push((Defined::Object(object.clone()), object.to_string(), what));
+        }
+        for (key, name, what) in &keys {
+            if let Some(&first) = self.defined.get(key) {
+                self.errors.push(
+                    Diagnostic::error(
+                        target.span,
+                        format!("{what} `{name}` is already defined (with the default library)"),
+                    )
+                    .with_label(first, "first defined here"),
+                );
+                return;
             }
-            return;
         }
-        let Output::Object(object) = output else {
-            unreachable!("only custom targets are actions");
-        };
+        for (key, _, _) in keys {
+            self.defined.insert(key, target.span);
+        }
+
         let step = match &target.definition {
+            Definition::CustomTarget(custom) | Definition::CustomAction(custom) => {
+                let output = match target.kind() {
+                    TargetKind::CustomTarget => Output::Objects(objects),
+                    _ => Output::Action,
+                };
+                self.custom(target, lib, custom, output)
+            }
+            _ => {
+                let [object] =
+                    <[Object; 1]>::try_from(objects).expect("builtins create one object");
+                self.builtin(target, object)
+            }
+        };
+        if let Some(step) = step {
+            self.push(target, step);
+        }
+    }
+
+    /// The step of a target the build has a builtin for, or `None` for an
+    /// external object, or if a target it uses failed to lower, which has
+    /// been reported.
+    fn builtin(&mut self, target: &Rc<Target>, object: Object) -> Option<Step> {
+        let lib = object.lib.clone();
+        let name = object.name.clone();
+        Some(match &target.definition {
             Definition::External(_) => {
                 let input = Input::External(self.externals.len());
                 self.indices.insert(Rc::as_ptr(target), input);
@@ -364,7 +369,7 @@ impl<'a> Lowering<'a> {
                     object,
                     span: target.span,
                 });
-                return;
+                return None;
             }
             Definition::Module(module) | Definition::BoundProgram(module) => {
                 // A bound program takes the defaults for its language's
@@ -374,9 +379,8 @@ impl<'a> Lowering<'a> {
                     TargetKind::Module => (defaults, "MODULE", "*MODULE"),
                     _ => (module.language.bound_command(), "PGM", "*PGM"),
                 };
-                let Some(inputs) = self.inputs(&module.files) else {
-                    return;
-                };
+                let inputs = self.objects(&module.files)?;
+                let order_only = self.targets(&module.after)?;
                 let source = self.resolve(target.scope, &module.source);
                 let mut params = match module.language {
                     Language::Sqlrpgle => vec![
@@ -405,7 +409,10 @@ impl<'a> Lowering<'a> {
                         file: "EVFEVENT",
                         name: object.name.clone(),
                     }),
-                    output: Output::Object(object),
+                    name,
+                    lib,
+                    output: Output::Objects(vec![object]),
+                    check_outputs: false,
                     command: Invocation {
                         name: command.name.into(),
                         params,
@@ -414,7 +421,7 @@ impl<'a> Lowering<'a> {
                     source_member: None,
                     stream_files: Vec::new(),
                     inputs,
-                    order_only: Vec::new(),
+                    order_only,
                     span: target.span,
                 }
             }
@@ -435,12 +442,8 @@ impl<'a> Lowering<'a> {
                     }
                     Some(objects)
                 };
-                let Some(modules) = objects(&program.modules) else {
-                    return;
-                };
-                let Some(srvpgms) = objects(&program.service_programs) else {
-                    return;
-                };
+                let modules = objects(&program.modules)?;
+                let srvpgms = objects(&program.service_programs)?;
                 let entry_module = program.entry_module.as_ref().map(|entry| {
                     let i = program.modules.iter().position(|m| Rc::ptr_eq(m, entry));
                     modules[i.expect("the entry module is one of the program's")].clone()
@@ -473,7 +476,10 @@ impl<'a> Lowering<'a> {
                 }
                 params.extend(self.options(target.scope, command, command, &program.options));
                 Step {
-                    output: Output::Object(object),
+                    name,
+                    lib,
+                    output: Output::Objects(vec![object]),
+                    check_outputs: false,
                     command: Invocation {
                         name: command.name.into(),
                         params,
@@ -503,9 +509,7 @@ impl<'a> Lowering<'a> {
                 let mut order_only = Vec::new();
                 for (name, program) in programs {
                     let Some(program) = program else { continue };
-                    let Some(&input) = self.indices.get(&Rc::as_ptr(program)) else {
-                        return;
-                    };
+                    let &input = self.indices.get(&Rc::as_ptr(program))?;
                     params.push(param(name, self.object_of(input).libl()));
                     if !order_only.contains(&input) {
                         order_only.push(input);
@@ -523,7 +527,10 @@ impl<'a> Lowering<'a> {
                         file: "EVFEVENT",
                         name: object.name.clone(),
                     }),
-                    output: Output::Object(object),
+                    name,
+                    lib,
+                    output: Output::Objects(vec![object]),
+                    check_outputs: false,
                     command: Invocation {
                         name: cl::CRTCMD.name.into(),
                         params,
@@ -562,7 +569,10 @@ impl<'a> Lowering<'a> {
                         file: "EVFEVENT",
                         name: object.name.clone(),
                     }),
-                    output: Output::Object(object),
+                    name,
+                    lib,
+                    output: Output::Objects(vec![object]),
+                    check_outputs: false,
                     command: Invocation {
                         name: cl::CRTDSPF.name.into(),
                         params,
@@ -575,9 +585,10 @@ impl<'a> Lowering<'a> {
                     span: target.span,
                 }
             }
-            Definition::CustomTarget(_) => unreachable!("lowered above"),
-        };
-        self.push(target, step);
+            Definition::CustomTarget(_) | Definition::CustomAction(_) => {
+                unreachable!("custom targets aren't builtins")
+            }
+        })
     }
 
     fn push(&mut self, target: &Rc<Target>, step: Step) {
@@ -587,12 +598,13 @@ impl<'a> Lowering<'a> {
         self.scopes.push(target.scope);
     }
 
-    /// The step of a custom target, or `None` if a target it uses failed to
-    /// lower, which has been reported.
-    fn custom_target(
+    /// The step of a custom target or action, or `None` if a target it uses
+    /// failed to lower, which has been reported.
+    fn custom(
         &self,
         target: &Target,
-        custom: &CustomTarget,
+        lib: Rc<str>,
+        custom: &Custom,
         output: Output,
     ) -> Option<Step> {
         // The definition checked that each is given once.
@@ -600,10 +612,10 @@ impl<'a> Lowering<'a> {
         let mut stream_files = Vec::new();
         for input in &custom.inputs {
             match input {
-                Argument::Target(used) => inputs.push(*self.indices.get(&Rc::as_ptr(used))?),
+                Argument::Object(object) => inputs.push(self.input(object)?),
                 Argument::StreamFile(path) => stream_files.push(self.source_dir.join(path)),
                 Argument::Value(_) | Argument::List(_) => {
-                    unreachable!("inputs are targets and stream files")
+                    unreachable!("inputs are objects and stream files")
                 }
             }
         }
@@ -613,6 +625,8 @@ impl<'a> Lowering<'a> {
             .map(|(param, value)| (param.clone(), self.argument(value)))
             .collect();
         Some(Step {
+            name: target.name.clone(),
+            lib,
             output,
             command: Invocation {
                 name: custom.command.clone(),
@@ -622,26 +636,21 @@ impl<'a> Lowering<'a> {
             source_member: None,
             stream_files,
             inputs,
-            order_only: Vec::new(),
+            order_only: self.targets(&custom.after)?,
             events: None,
+            check_outputs: target.kind() == TargetKind::CustomTarget,
             span: target.span,
         })
     }
 
-    /// A custom target's parameter value as CL. Its targets have been
-    /// lowered.
+    /// A custom target's parameter value as CL. Its objects have been
+    /// lowered, as they are inputs.
     fn argument(&self, argument: &Argument) -> ClValue {
         match argument {
             Argument::Value(value) => value.clone(),
-            Argument::Target(target) => {
-                let input = self.indices[&Rc::as_ptr(target)];
-                match input {
-                    Input::Step(i) => match &self.steps[i].output {
-                        Output::Object(object) => object.qualified(),
-                        Output::Action { .. } => unreachable!("actions can't be parameters"),
-                    },
-                    Input::External(i) => self.externals[i].object.qualified(),
-                }
+            Argument::Object(object) => {
+                let input = self.input(object).expect("parameters name inputs");
+                self.object_of(input).qualified()
             }
             Argument::StreamFile(path) => self.path(&self.source_dir.join(path)),
             Argument::List(items) => {
@@ -650,22 +659,40 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// What `object` names in the graph, or `None` if its target failed to
+    /// lower, which has been reported.
+    fn input(&self, object: &ObjectRef) -> Option<Input> {
+        let &input = self.indices.get(&Rc::as_ptr(object.target()))?;
+        Some(match (object, input) {
+            (ObjectRef::Output(_, index), Input::Step(step)) => Input::Object(step, *index),
+            _ => input,
+        })
+    }
+
+    /// What `objects` name, or `None` if one of their targets failed to
+    /// lower, which has been reported.
+    fn objects(&self, objects: &[ObjectRef]) -> Option<Vec<Input>> {
+        objects.iter().map(|object| self.input(object)).collect()
+    }
+
     /// The steps or external objects of `targets`, or `None` if one of them
     /// failed to lower, which has been reported.
-    fn inputs(&self, targets: &[Rc<Target>]) -> Option<Vec<Input>> {
+    fn targets(&self, targets: &[Rc<Target>]) -> Option<Vec<Input>> {
         targets
             .iter()
             .map(|target| self.indices.get(&Rc::as_ptr(target)).copied())
             .collect()
     }
 
-    /// The object of a step or external object lowered so far.
+    /// The one object an input names: one of a step's, the object of a step
+    /// that creates one, or an external object.
     fn object_of(&self, input: Input) -> &Object {
         match input {
-            Input::Step(i) => self.steps[i]
-                .output
-                .object()
-                .expect("only custom targets are actions, and they aren't used this way"),
+            Input::Step(i) => match self.steps[i].objects() {
+                [object] => object,
+                objects => unreachable!("{} objects aren't one", objects.len()),
+            },
+            Input::Object(i, j) => &self.steps[i].objects()[j],
             Input::External(i) => &self.externals[i].object,
         }
     }
@@ -683,16 +710,16 @@ impl<'a> Lowering<'a> {
         self.dir(scope).join(path).components().collect()
     }
 
-    /// What `target` makes, in its own library or the default one: the
-    /// object it creates, or for an action, nothing.
-    fn output(&mut self, target: &Target) -> Option<Output> {
+    /// The library of `target`: its own or the default one, or `None` if it
+    /// has neither, which is reported.
+    fn library(&mut self, target: &Target) -> Option<Rc<str>> {
         let lib = target.lib.clone().or_else(|| {
             self.build
                 .scope_chain(target.scope)
                 .find_map(|(_, scope)| scope.defaults.lib.as_ref())
                 .map(|lib| lib.node.clone())
         });
-        let Some(lib) = lib else {
+        if lib.is_none() {
             self.errors.push(Diagnostic::error(
                 target.span,
                 format!(
@@ -702,17 +729,8 @@ impl<'a> Lowering<'a> {
                     target.name
                 ),
             ));
-            return None;
-        };
-        let name = target.name.clone();
-        Some(match target.object_type() {
-            Some(ty) => Output::Object(Object {
-                lib,
-                name,
-                ty: ObjectType::new(ty),
-            }),
-            None => Output::Action { lib, name },
-        })
+        }
+        lib
     }
 
     /// A path as a CL string.
@@ -864,7 +882,7 @@ mod tests {
         );
         let srv = &graph.steps[2];
         assert_eq!(srv.inputs, [Input::Step(1), Input::Step(0)]);
-        assert_eq!(srv.output.path(), "/QSYS.LIB/PWLIB.LIB/SRV.SRVPGM");
+        assert_eq!(srv.paths()[0], "/QSYS.LIB/PWLIB.LIB/SRV.SRVPGM");
         assert_eq!(srv.events, None);
         let main = &graph.steps[1];
         assert_eq!(
@@ -1037,7 +1055,7 @@ mod tests {
             ]
         );
         let r = &graph.steps[0];
-        assert_eq!(r.output.path(), "/QSYS.LIB/L.LIB/R.PGM");
+        assert_eq!(r.paths()[0], "/QSYS.LIB/L.LIB/R.PGM");
         assert_eq!(
             r.events.as_ref().map(Member::path).as_deref(),
             Some("/QSYS.LIB/L.LIB/EVFEVENT.FILE/R.MBR")
@@ -1224,7 +1242,7 @@ mod tests {
              VLDCKR(*LIBL/CHK) PMTOVRPGM(*LIBL/CHK) ALLOW(*all) OPTION(*eventf) \
              TEXT('my command')"
         );
-        assert_eq!(command.output.path(), "/QSYS.LIB/L.LIB/CMD.CMD");
+        assert_eq!(command.paths()[0], "/QSYS.LIB/L.LIB/CMD.CMD");
         assert_eq!(command.inputs, []);
         assert_eq!(command.order_only, [Input::Step(1), Input::Step(2)]);
         assert_eq!(
@@ -1251,7 +1269,7 @@ mod tests {
             "CRTDSPF FILE(FILES/SCREEN) SRCFILE(QTEMP/QDDSSRC) SRCMBR(SCREEN) \
              OPTION(*src *EVENTF) RSTDSP(*yes)"
         );
-        assert_eq!(file.output.path(), "/QSYS.LIB/FILES.LIB/SCREEN.FILE");
+        assert_eq!(file.paths()[0], "/QSYS.LIB/FILES.LIB/SCREEN.FILE");
         assert_eq!(
             file.source.as_deref(),
             Some(Path::new("/home/me/proj/src/screen.dspf"))
@@ -1274,19 +1292,19 @@ mod tests {
             r#"defaults(library = "l");
                srv = external_service_program("util", library = "vendor");
                sql = stream_file("sql/./customers.sql");
-               table = custom_target("customers", "runsqlstm",
+               tables = custom_target("customers", "runsqlstm",
                    inputs = [sql],
                    parameters = {"srcstmf": sql, "commit": "*none", "dftrdbcol": "l"},
-                   creates = "*file");
-               custom_target("counter", "CRTDTAARA",
+                   outputs = [object("customers", "file"), object("orders", "file", library = "o")]);
+               counter = custom_target("counter", "CRTDTAARA",
                    parameters = {"dtaara": "counter", "type": "*dec", "len": [15, 0]},
-                   creates = "*DTAARA", library = "data");
-               grant = custom_target("grant", "grtobjaut",
-                   inputs = [srv, stream_file("grants.txt"), table],
-                   parameters = {"obj": [srv, table], "objtype": "*srvpgm", "user": "rsmusers",
-                                 "aut": "*use"});
-               custom_target("after", "dspobjd", inputs = [grant]);
-               module("m", "m.sqlrpgle", files = [table]);"#,
+                   outputs = [object("counter", "dtaara")], library = "data");
+               grant = custom_action("grant", "grtobjaut",
+                   inputs = [srv, stream_file("grants.txt"), tables[1], counter],
+                   parameters = {"obj": [srv, tables[1], counter], "objtype": "*srvpgm",
+                                 "user": "rsmusers", "aut": "*use"});
+               custom_action("after", "dspobjd", inputs = [tables], after = [grant]);
+               module("m", "m.sqlrpgle", files = [tables]);"#,
         )
         .unwrap();
         let commands: Vec<_> = graph.steps.iter().map(|s| s.command.to_string()).collect();
@@ -1295,36 +1313,70 @@ mod tests {
             [
                 "RUNSQLSTM COMMIT(*none) DFTRDBCOL(l) SRCSTMF('/home/me/proj/sql/customers.sql')",
                 "CRTDTAARA DTAARA(counter) LEN(15 0) TYPE(*dec)",
-                "GRTOBJAUT AUT(*use) OBJ(VENDOR/UTIL L/CUSTOMERS) OBJTYPE(*srvpgm) USER(rsmusers)",
+                "GRTOBJAUT AUT(*use) OBJ(VENDOR/UTIL O/ORDERS DATA/COUNTER) OBJTYPE(*srvpgm) \
+                 USER(rsmusers)",
                 "DSPOBJD",
                 "CRTSQLRPGI OBJ(L/M) OBJTYPE(*MODULE) SRCSTMF('/home/me/proj/m.sqlrpgle') \
                  OPTION(*EVENTF)",
             ]
         );
-        let paths: Vec<_> = graph.steps.iter().map(|s| s.output.path()).collect();
+        let paths: Vec<_> = graph.steps.iter().map(Step::paths).collect();
         assert_eq!(
             paths,
             [
-                "/QSYS.LIB/L.LIB/CUSTOMERS.FILE",
-                "/QSYS.LIB/DATA.LIB/COUNTER.DTAARA",
-                "actions/L/GRANT",
-                "actions/L/AFTER",
-                "/QSYS.LIB/L.LIB/M.MODULE",
+                vec![
+                    "/QSYS.LIB/L.LIB/CUSTOMERS.FILE",
+                    "/QSYS.LIB/O.LIB/ORDERS.FILE"
+                ],
+                vec!["/QSYS.LIB/DATA.LIB/COUNTER.DTAARA"],
+                vec!["actions/L/GRANT"],
+                vec!["actions/L/AFTER"],
+                vec!["/QSYS.LIB/L.LIB/M.MODULE"],
             ]
         );
-        let [table, _, grant, after, module] = &graph.steps[..] else {
+        let [tables, counter, grant, after, module] = &graph.steps[..] else {
             panic!();
         };
         assert_eq!(
-            table.stream_files,
+            tables.stream_files,
             [Path::new("/home/me/proj/sql/customers.sql")]
         );
-        assert!(table.inputs.is_empty());
+        assert!(tables.inputs.is_empty());
+        // Only custom targets' objects are checked.
+        assert!(tables.check_outputs && counter.check_outputs);
+        assert!(!grant.check_outputs && !module.check_outputs);
+        assert_eq!(counter.to_string(), "DATA/COUNTER");
         // In the order given.
-        assert_eq!(grant.inputs, [Input::External(0), Input::Step(0)]);
+        assert_eq!(
+            grant.inputs,
+            [Input::External(0), Input::Object(0, 1), Input::Step(1)]
+        );
         assert_eq!(grant.stream_files, [Path::new("/home/me/proj/grants.txt")]);
-        assert_eq!(after.inputs, [Input::Step(2)]);
-        assert_eq!(module.inputs, [Input::Step(0)]);
+        assert_eq!(after.inputs, [Input::Step(0)]);
+        assert_eq!(after.order_only, [Input::Step(2)]);
+        assert_eq!(module.inputs, [Input::Object(0, 0), Input::Object(0, 1)]);
+    }
+
+    #[test]
+    fn compiles_after_actions() {
+        let graph = lower_src(
+            r#"defaults(library = "l");
+               schema = custom_action("schema", "runsqlstm",
+                   inputs = [stream_file("up.sql")],
+                   parameters = {"srcstmf": stream_file("up.sql")});
+               d = display_file("d", "d.dspf");
+               module("m", "m.rpgle", files = [d], after = [schema]);
+               program("p", "p.rpgle", after = [schema]);"#,
+        )
+        .unwrap();
+        let [_, _, m, p, pgm] = &graph.steps[..] else {
+            panic!("{:?}", graph.steps);
+        };
+        // Order-only: running the action again doesn't compile again.
+        assert_eq!(m.inputs, [Input::Step(1)]);
+        assert_eq!(m.order_only, [Input::Step(0)]);
+        assert_eq!(p.order_only, [Input::Step(0)]);
+        assert!(pgm.order_only.is_empty());
     }
 
     #[test]
@@ -1333,17 +1385,29 @@ mod tests {
             lower_src(
                 r#"defaults(library = "l");
                    display_file("f", "f.dspf");
-                   custom_target("f", "runsqlstm", creates = "*file", library = "l");"#
+                   custom_target("t", "runsqlstm", outputs = [object("f", "file", library = "l")]);"#
             )
             .unwrap_err(),
-            ["custom_target `L/F` is already defined (with the default library)"]
+            ["file `L/F` is already defined (with the default library)"]
         );
-        // An action creates no object, so it can share a name with one.
+        assert_eq!(
+            lower_src(
+                r#"defaults(library = "l");
+                   custom_target("t", "runsqlstm", outputs = [object("f", "file")]);
+                   custom_action("t", "x", library = "l");"#
+            )
+            .unwrap_err(),
+            ["custom_action `L/T` is already defined (with the default library)"]
+        );
+        // A custom target's or action's name only identifies it, so it can be
+        // an object's.
         assert!(
             lower_src(
                 r#"defaults(library = "l");
                    display_file("f", "f.dspf");
-                   custom_target("f", "dspobjd");"#
+                   custom_action("f", "dspobjd");
+                   custom_target("d", "runsqlstm", outputs = [object("x", "file")]);
+                   display_file("d", "d.dspf");"#
             )
             .is_ok()
         );

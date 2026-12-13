@@ -17,7 +17,7 @@ use super::error::RuntimeError;
 use super::schema::{Field, NUM, QUOTED, STR, Schema};
 use super::value::{Type, Value};
 use crate::ast::Spanned;
-use crate::cl::{self, ClValue, Command, Language, Options};
+use crate::cl::{self, ClValue, Command, Language, ObjectType, Options};
 use crate::source::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,6 +29,7 @@ pub enum TargetKind {
     Command,
     DisplayFile,
     CustomTarget,
+    CustomAction,
 }
 
 impl TargetKind {
@@ -41,19 +42,21 @@ impl TargetKind {
             TargetKind::Command => "command",
             TargetKind::DisplayFile => "display_file",
             TargetKind::CustomTarget => "custom_target",
+            TargetKind::CustomAction => "custom_action",
         }
     }
 
-    /// The type of object targets of this kind create, as in `*PGM`, or
-    /// `None` for custom targets, which give their own.
-    pub const fn object_type(self) -> Option<&'static str> {
+    /// The type of the one object targets of this kind create, or `None`
+    /// for custom targets, which list theirs, and actions, which create
+    /// none.
+    pub const fn object_type(self) -> Option<ObjectType> {
         Some(match self {
-            TargetKind::Module => "*MODULE",
-            TargetKind::Program | TargetKind::BoundProgram => "*PGM",
-            TargetKind::ServiceProgram => "*SRVPGM",
-            TargetKind::Command => "*CMD",
-            TargetKind::DisplayFile => "*FILE",
-            TargetKind::CustomTarget => return None,
+            TargetKind::Module => ObjectType::MODULE,
+            TargetKind::Program | TargetKind::BoundProgram => ObjectType::PROGRAM,
+            TargetKind::ServiceProgram => ObjectType::SERVICE_PROGRAM,
+            TargetKind::Command => ObjectType::COMMAND,
+            TargetKind::DisplayFile => ObjectType::FILE,
+            TargetKind::CustomTarget | TargetKind::CustomAction => return None,
         })
     }
 }
@@ -64,12 +67,16 @@ impl fmt::Display for TargetKind {
     }
 }
 
-/// An object the build creates.
+/// What the build creates: an object, or for a custom target the objects it
+/// lists, or for an action nothing.
 #[derive(Debug)]
 pub struct Target {
-    /// The object name, uppercased.
+    /// The object name, uppercased. A custom target's or action's name only
+    /// identifies it.
     pub name: Rc<str>,
     /// The library, uppercased, or `None` for the build's default library.
+    /// A custom target's objects are in it unless they give their own, and
+    /// a custom target or action runs with it as the current library.
     pub lib: Option<Rc<str>>,
     pub definition: Definition,
     /// The scope of the build file that defined it, whose directory its
@@ -90,7 +97,9 @@ pub enum Definition {
     BoundProgram(Module),
     Command(CommandDef),
     DisplayFile(DisplayFile),
-    CustomTarget(CustomTarget),
+    CustomTarget(Custom),
+    /// A command that creates nothing the build tracks.
+    CustomAction(Custom),
     /// An object of this kind that the build uses but doesn't create, such
     /// as a service program from another product. Only modules and service
     /// programs, which can be bound.
@@ -110,7 +119,10 @@ pub struct Module {
     /// The files the source uses, which compilers don't report, so the
     /// build compiles it after them and again when their record formats
     /// change.
-    pub files: Vec<Rc<Target>>,
+    pub files: Vec<ObjectRef>,
+    /// Actions to run before compiling, such as SQL scripts creating the
+    /// tables the source uses. Running them again doesn't compile again.
+    pub after: Vec<Rc<Target>>,
 }
 
 #[derive(Debug)]
@@ -155,19 +167,85 @@ pub struct DisplayFile {
     pub options: Options,
 }
 
-/// Any CL command the build has no builtin for, such as RUNSQLSTM.
+/// Any CL command the build has no builtin for, such as RUNSQLSTM: a custom
+/// target, which creates the objects it lists, or an action, which lists
+/// none.
 #[derive(Debug)]
-pub struct CustomTarget {
+pub struct Custom {
     /// The command's name, uppercased.
     pub command: Rc<str>,
     /// Its parameters by name, uppercased, in order.
     pub params: Vec<(Rc<str>, Argument)>,
-    /// The type of object the command creates, uppercased, as in `*FILE`,
-    /// or `None` for an action, which creates none.
-    pub creates: Option<Rc<str>>,
-    /// Everything the command uses, in order, each once: targets and
-    /// stream files, which are all the parameters can name.
+    /// Everything the command uses, in order, each once: objects and stream
+    /// files, which are all the parameters can name. Never an action.
     pub inputs: Vec<Argument>,
+    /// The objects a custom target creates, at least one, each once. None
+    /// for an action.
+    pub outputs: Vec<ObjectDecl>,
+    /// Actions to run first, which don't make the command run again.
+    pub after: Vec<Rc<Target>>,
+}
+
+/// An object a custom target creates, made by `object(name, type)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectDecl {
+    /// Uppercased.
+    pub name: Rc<str>,
+    pub ty: ObjectType,
+    /// Uppercased, or `None` for the custom target's library.
+    pub lib: Option<Rc<str>>,
+}
+
+/// Displays it as written, e.g. `object("CATEGORY", "file")`.
+impl fmt::Display for ObjectDecl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "object({:?}, {:?}", &*self.name, self.ty.word())?;
+        if let Some(lib) = &self.lib {
+            write!(f, ", library = {:?}", &**lib)?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// Something that names objects the build creates or uses: a target, for
+/// all of its objects, or one object of a custom target, by its position in
+/// `outputs`.
+#[derive(Debug, Clone)]
+pub enum ObjectRef {
+    Target(Rc<Target>),
+    Output(Rc<Target>, usize),
+}
+
+impl ObjectRef {
+    pub fn target(&self) -> &Rc<Target> {
+        match self {
+            ObjectRef::Target(target) | ObjectRef::Output(target, _) => target,
+        }
+    }
+
+    fn same(&self, other: &ObjectRef) -> bool {
+        match (self, other) {
+            (ObjectRef::Target(a), ObjectRef::Target(b)) => Rc::ptr_eq(a, b),
+            (ObjectRef::Output(a, i), ObjectRef::Output(b, j)) => Rc::ptr_eq(a, b) && i == j,
+            _ => false,
+        }
+    }
+
+    /// Whether this names all of `other`'s objects, and more.
+    fn covers(&self, other: &ObjectRef) -> bool {
+        matches!((self, other), (ObjectRef::Target(a), ObjectRef::Output(b, _)) if Rc::ptr_eq(a, b))
+    }
+}
+
+/// Displays it as a value, e.g. `<display_file L/D>` or
+/// `<custom_target L/T>[0]`.
+impl fmt::Display for ObjectRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ObjectRef::Target(target) => write!(f, "<{target}>"),
+            ObjectRef::Output(target, index) => write!(f, "<{target}>[{index}]"),
+        }
+    }
 }
 
 /// The value of a custom target's parameter, which may name what the
@@ -176,9 +254,9 @@ pub struct CustomTarget {
 pub enum Argument {
     /// A value written as given.
     Value(ClValue),
-    /// An object the build creates or uses, written as its qualified name.
-    /// Never an action: those create no object to name.
-    Target(Rc<Target>),
+    /// One object the build creates or uses, written as its qualified name:
+    /// a target that creates one, or one of a custom target's.
+    Object(ObjectRef),
     /// A stream file, written as its absolute path in apostrophes. The path
     /// is relative to the root build file's directory, or absolute.
     StreamFile(Rc<Path>),
@@ -187,10 +265,10 @@ pub enum Argument {
 }
 
 impl Argument {
-    /// Whether both are the same target or stream file.
+    /// Whether both are the same object or stream file.
     fn same_input(&self, other: &Argument) -> bool {
         match (self, other) {
-            (Argument::Target(a), Argument::Target(b)) => Rc::ptr_eq(a, b),
+            (Argument::Object(a), Argument::Object(b)) => a.same(b),
             (Argument::StreamFile(a), Argument::StreamFile(b)) => a == b,
             _ => false,
         }
@@ -198,12 +276,17 @@ impl Argument {
 }
 
 impl Target {
-    /// The type of object the target creates, as in `*PGM`, or `None` for
-    /// an action.
-    pub fn object_type(&self) -> Option<&str> {
+    /// The type of the one object the target creates, or `None` for a
+    /// custom target, which lists its own, or an action.
+    pub fn object_type(&self) -> Option<ObjectType> {
+        self.kind().object_type()
+    }
+
+    /// The objects a custom target creates; empty for other targets.
+    pub fn outputs(&self) -> &[ObjectDecl] {
         match &self.definition {
-            Definition::CustomTarget(custom) => custom.creates.as_deref(),
-            _ => self.kind().object_type(),
+            Definition::CustomTarget(custom) => &custom.outputs,
+            _ => &[],
         }
     }
 
@@ -216,6 +299,7 @@ impl Target {
             Definition::Command(_) => TargetKind::Command,
             Definition::DisplayFile(_) => TargetKind::DisplayFile,
             Definition::CustomTarget(_) => TargetKind::CustomTarget,
+            Definition::CustomAction(_) => TargetKind::CustomAction,
             Definition::External(kind) => kind,
         }
     }
@@ -291,9 +375,13 @@ pub struct Scope {
     pub defaults: Defaults,
 }
 
-/// What makes a target distinct: the type of object it creates, or `None`
-/// for an action, its name and library.
-type TargetKey = (Option<Rc<str>>, Rc<str>, Option<Rc<str>>);
+/// What can only be defined once: an object, by its type, name and library,
+/// or a custom target or action, by its name and library.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TargetKey {
+    Object(ObjectType, Rc<str>, Option<Rc<str>>),
+    Custom(Rc<str>, Option<Rc<str>>),
+}
 
 /// The defaults one build file sets, each with the span of the keyword that
 /// set it.
@@ -337,8 +425,9 @@ impl Build {
         ScopeId(self.scopes.len() - 1)
     }
 
-    /// Adds a target, rejecting it if one of the same kind, name and library
-    /// has already been defined.
+    /// Adds a target, rejecting it if an object it creates has already been
+    /// defined, or for a custom target or action, one of the same name and
+    /// library.
     ///
     /// An external object can be defined again, by each build file that uses
     /// it, which gives the first definition back. It can't also be a target
@@ -347,25 +436,45 @@ impl Build {
     /// A target without a library can't be compared with one whose library
     /// is the default library, so lowering has to check those again.
     fn define(&mut self, target: Target) -> Result<Rc<Target>, RuntimeError> {
-        let key = (
-            target.object_type().map(Rc::from),
-            target.name.clone(),
-            target.lib.clone(),
-        );
-        if let Some(first) = self.defined.get(&key) {
+        // Each key, with what it is in messages.
+        let keys: Vec<(TargetKey, &str)> = match target.object_type() {
+            Some(ty) => vec![(
+                TargetKey::Object(ty, target.name.clone(), target.lib.clone()),
+                target.kind().as_str(),
+            )],
+            None => std::iter::once((
+                TargetKey::Custom(target.name.clone(), target.lib.clone()),
+                target.kind().as_str(),
+            ))
+            .chain(target.outputs().iter().map(|output| {
+                let lib = output.lib.clone().or_else(|| target.lib.clone());
+                (
+                    TargetKey::Object(output.ty, output.name.clone(), lib),
+                    output.ty.word(),
+                )
+            }))
+            .collect(),
+        };
+        for (key, what) in &keys {
+            let Some(first) = self.defined.get(key) else {
+                continue;
+            };
             if first.is_external() && target.is_external() {
                 return Ok(first.clone());
             }
+            let (TargetKey::Object(_, name, lib) | TargetKey::Custom(name, lib)) = key;
             return Err(RuntimeError::DuplicateTarget {
-                kind: target.kind(),
-                name: key.1,
-                lib: key.2,
+                what: (*what).into(),
+                name: name.clone(),
+                lib: lib.clone(),
                 span: target.span,
                 first: first.span,
             });
         }
         let target = Rc::new(target);
-        self.defined.insert(key, target.clone());
+        for (key, _) in keys {
+            self.defined.insert(key, target.clone());
+        }
         self.targets.push(target.clone());
         Ok(target)
     }
@@ -391,13 +500,25 @@ pub const SOURCES: Schema = Schema::Union(&[STR, Schema::Array(&STR)]);
 
 const LIBRARY: Field = Field::optional("library", STR);
 const INCLUDE_DIRS: Field = Field::optional("include_dirs", Schema::Array(&STR));
-/// Custom targets must also create a file, which [`files`] checks.
+/// Custom targets and their objects must be files, which [`files`] checks.
 const FILES: Field = Field::optional(
     "files",
     Schema::Array(&Schema::Named(
-        "display_file or custom_target",
+        "display_file, custom_target or output",
         &Schema::Union(&[
             Schema::Target(TargetKind::DisplayFile),
+            Schema::Target(TargetKind::CustomTarget),
+            Schema::Type(Type::Output),
+        ]),
+    )),
+);
+/// Custom targets are accepted only to say why they can't be, in [`after`].
+const AFTER: Field = Field::optional(
+    "after",
+    Schema::Array(&Schema::Named(
+        "custom_action",
+        &Schema::Union(&[
+            Schema::Target(TargetKind::CustomAction),
             Schema::Target(TargetKind::CustomTarget),
         ]),
     )),
@@ -424,15 +545,17 @@ pub const MODULE_KEYWORDS: &[Field] = &[
     LIBRARY,
     INCLUDE_DIRS,
     FILES,
+    AFTER,
     Field::optional("options", OPTIONS),
 ];
 
 pub const BOUND_PROGRAM_KEYWORDS: &[Field] = MODULE_KEYWORDS;
 
-pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<6, 12>([
+pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<7, 13>([
     LIBRARY,
     INCLUDE_DIRS,
     FILES,
+    AFTER,
     BIND,
     Field::optional("options", OPTIONS),
     Field::optional(
@@ -441,10 +564,11 @@ pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<6, 12>([
     ),
 ]);
 
-pub const SERVICE_PROGRAM_KEYWORDS: &[Field] = &with_language_options::<6, 12>([
+pub const SERVICE_PROGRAM_KEYWORDS: &[Field] = &with_language_options::<7, 13>([
     LIBRARY,
     INCLUDE_DIRS,
     FILES,
+    AFTER,
     BIND,
     Field::optional("options", OPTIONS),
     Field::optional("binder_source", STR),
@@ -476,6 +600,7 @@ const ARGUMENT_SCALAR: Schema = Schema::Union(&[
     NUM,
     QUOTED,
     Schema::Type(Type::Target),
+    Schema::Type(Type::Output),
     Schema::Type(Type::StreamFile),
 ]);
 const ARGUMENT_ELEMENT: Schema = Schema::Named(
@@ -484,24 +609,37 @@ const ARGUMENT_ELEMENT: Schema = Schema::Named(
 );
 
 /// The parameters of a custom target's command: like [`OPTIONS`], but
-/// values may also be targets and stream files.
+/// values may also be targets, outputs and stream files.
 pub const PARAMETERS: Schema = Schema::Map(&Schema::Named(
     "parameter value",
     &Schema::Union(&[ARGUMENT_SCALAR, Schema::Array(&ARGUMENT_ELEMENT)]),
 ));
 
+const CUSTOM_INPUTS: Field = Field::optional(
+    "inputs",
+    Schema::Array(&Schema::Union(&[
+        Schema::Type(Type::Target),
+        Schema::Type(Type::Output),
+        Schema::Type(Type::StreamFile),
+    ])),
+);
+
 pub const CUSTOM_TARGET_KEYWORDS: &[Field] = &[
     LIBRARY,
+    CUSTOM_INPUTS,
     Field::optional("parameters", PARAMETERS),
-    Field::optional("creates", STR),
-    Field::optional(
-        "inputs",
-        Schema::Array(&Schema::Union(&[
-            Schema::Type(Type::Target),
-            Schema::Type(Type::StreamFile),
-        ])),
-    ),
+    Field::required("outputs", Schema::Array(&Schema::Type(Type::Object))),
+    AFTER,
 ];
+
+pub const CUSTOM_ACTION_KEYWORDS: &[Field] = &[
+    LIBRARY,
+    CUSTOM_INPUTS,
+    Field::optional("parameters", PARAMETERS),
+    AFTER,
+];
+
+pub const OBJECT_KEYWORDS: &[Field] = &[LIBRARY];
 
 pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<6, 12>([
     LIBRARY,
@@ -529,17 +667,22 @@ const fn with_language_options<const N: usize, const M: usize>(fields: [Field; N
     all
 }
 
-/// `module(name, source, library =, include_dirs =, files =, options =)`: a module compiled
-/// from a source file, in the language its extension names.
+/// `module(name, source, library =, include_dirs =, files =, after =, options =)`: a module
+/// compiled from a source file, in the language its extension names.
 ///
 /// `files` lists the files the source uses, such as display files. The
 /// compiler doesn't report them, so they must be given for the module to be
 /// compiled after them, and again when their record formats change.
+///
+/// `after` lists actions (`custom_action`) to run first, such as a script
+/// that sets up what the source uses. Running them again doesn't compile
+/// again: for a file the source uses, create it with a custom target and
+/// name it in `files`.
 pub fn define_module(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_compiled(ctx, args, TargetKind::Module)
 }
 
-/// `bound_program(name, source, library =, include_dirs =, options =)`: a
+/// `bound_program(name, source, library =, include_dirs =, files =, after =, options =)`: a
 /// program compiled from one source file in a single step, with CRTBNDRPG,
 /// CRTSQLRPGI OBJTYPE(*PGM), CRTBNDCL and so on, rather than bound from
 /// modules by CRTPGM.
@@ -584,6 +727,7 @@ fn define_compiled(
         options,
         include_dirs: include_dirs(&args)?,
         files: files(&args)?,
+        after: after(&args, COMPILE_AFTER_HINT)?,
     };
     let definition = match kind {
         TargetKind::Module => Definition::Module(module),
@@ -599,12 +743,12 @@ fn define_compiled(
     Ok(Value::Target(target))
 }
 
-/// `program(name, sources..., library =, include_dirs =, files =, bind =, options =, rpgle =, ...)`:
+/// `program(name, sources..., library =, include_dirs =, files =, after =, bind =, options =, rpgle =, ...)`:
 /// a program bound from the modules compiled from its sources and the modules
 /// and service programs in `bind`.
 ///
 /// Each source becomes a module named after the file, in the program's
-/// library, with the program's include directories and files, and its
+/// library, with the program's include directories, files and `after`, and its
 /// options for the source's language. Modules in `bind` are bound by copy after those, and
 /// service programs by reference.
 ///
@@ -618,7 +762,7 @@ pub fn define_program(ctx: &mut Context<'_>, args: Args) -> Result<Value, Runtim
     define_bound(ctx, args, TargetKind::Program)
 }
 
-/// `service_program(name, sources..., library =, include_dirs =, files =, bind =, binder_source =, options =, rpgle =, ...)`:
+/// `service_program(name, sources..., library =, include_dirs =, files =, after =, bind =, binder_source =, options =, rpgle =, ...)`:
 /// a service program, with sources and binding as for `program`.
 ///
 /// `binder_source` is the path of a binder source stream file listing the
@@ -641,6 +785,7 @@ fn define_bound(
     let options = keyword_options(&args, "options", command)?;
     let include_dirs = include_dirs(&args)?;
     let files = files(&args)?;
+    let after = after(&args, COMPILE_AFTER_HINT)?;
     let language_options = Language::ALL
         .into_iter()
         .map(|l| Ok((l, keyword_options(&args, l.name(), l.command())?)))
@@ -663,6 +808,7 @@ fn define_bound(
             options: language_options[&language].clone(),
             include_dirs: include_dirs.clone(),
             files: files.clone(),
+            after: after.clone(),
         };
         modules.push(ctx.build.define(Target {
             name: module_name(path, span)?,
@@ -809,28 +955,53 @@ pub fn define_display_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, R
     Ok(Value::Target(target))
 }
 
-/// `custom_target(name, command, inputs =, parameters =, library =, creates =)`:
-/// runs any CL command, for what the build has no builtin for, such as SQL
-/// scripts with RUNSQLSTM.
+/// `custom_target(name, command, inputs =, parameters =, outputs =, library =, after =)`:
+/// runs any CL command that creates objects, for what the build has no
+/// builtin for, such as SQL scripts with RUNSQLSTM.
 ///
-/// `inputs` lists everything the command uses: targets, and stream files
-/// made with `stream_file(path)`. The command runs again when they change;
-/// as for compiles, a file counts as changed when its record formats do,
-/// and a service program when its signatures do.
+/// `outputs` lists the objects the command creates, made with
+/// `object(name, type)`, at least one. They are in `library` unless they
+/// give their own. The command must create or change each of them every
+/// time it runs, or the build fails. Others name one of them by its position,
+/// as in `t[0]`, or all of them with the target itself: in `files`, the
+/// target means every file it creates.
+///
+/// `inputs` lists everything the command uses: targets, outputs of custom
+/// targets, and stream files made with `stream_file(path)`. The command runs
+/// again when they change; as for compiles, a file counts as changed when
+/// its record formats do, and a service program when its signatures do.
+/// Actions can't be inputs, as running one never runs anything else again:
+/// name them in `after`, to run them first.
 ///
 /// `parameters` are written like `options`, except that they can name the
-/// inputs: a target is written as its qualified name, and a stream file as
-/// its absolute path. Naming anything not in `inputs` is an error, so that
-/// what the target depends on is always visible in one place.
+/// inputs: an object as its qualified name, and a stream file as its
+/// absolute path. Naming anything not in `inputs` is an error, so that what
+/// the target depends on is always visible in one place. A custom target
+/// with several objects can only be named by one of its outputs.
 ///
-/// With `creates`, the command creates the object `name` of that type, in
-/// `library`, which other targets can use; it should create it again
-/// without failing when it runs again. Without it, the target is an action,
-/// which creates nothing and runs whenever what it uses changes.
-///
-/// The command runs with the target's library as the current library,
-/// where most commands put what they create when it isn't qualified.
+/// The name only identifies the target. The command runs with `library` as
+/// the current library, where most commands put what they create when it
+/// isn't qualified.
 pub fn define_custom_target(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    define_custom(ctx, args, TargetKind::CustomTarget)
+}
+
+/// `custom_action(name, command, inputs =, parameters =, library =, after =)`:
+/// runs any CL command that creates nothing the build tracks, such as one
+/// granting authorities.
+///
+/// It runs when what it uses changes, with `inputs`, `parameters` and
+/// `after` as for `custom_target`. Other targets can only name it in their
+/// `after`, to run it first: running it again doesn't run them again.
+pub fn define_custom_action(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    define_custom(ctx, args, TargetKind::CustomAction)
+}
+
+fn define_custom(
+    ctx: &mut Context<'_>,
+    args: Args,
+    kind: TargetKind,
+) -> Result<Value, RuntimeError> {
     let name = object_name(&args.positional[0])?;
     let lib = library(&args)?;
     let command_arg = &args.positional[1];
@@ -844,50 +1015,43 @@ pub fn define_custom_target(ctx: &mut Context<'_>, args: Args) -> Result<Value, 
         )
     })?;
 
-    let creates = args
-        .keyword("creates")
-        .map(|arg| {
-            let ty = string(&arg.node).to_ascii_uppercase();
-            let valid = ty.strip_prefix('*').is_some_and(|rest| {
-                (1..=9).contains(&rest.len())
-                    && rest.starts_with(|c: char| c.is_ascii_uppercase())
-                    && rest.chars().all(|c| c.is_ascii_alphanumeric())
-            });
-            if valid {
-                Ok(Rc::from(ty))
-            } else {
-                Err(invalid(
-                    arg.span,
-                    format!(
-                        "`{}` is not an object type: it should look like `*FILE`",
-                        string(&arg.node)
-                    ),
-                ))
-            }
-        })
-        .transpose()?;
-
     // Everything the command uses is listed here, so the call shows what
     // the target depends on; parameters can only name what is.
     let mut inputs: Vec<Argument> = Vec::new();
     if let Some(arg) = args.keyword("inputs") {
-        let Value::Array(items) = &arg.node else {
-            unreachable!(
-                "the signature should guarantee an array, found {}",
-                arg.node.ty()
-            );
-        };
-        for item in items.iter() {
+        let invalid = |message| invalid(arg.span, message);
+        for item in array(&arg.node) {
             let input = match item {
-                Value::Target(target) => Argument::Target(target.clone()),
+                Value::Target(target) if target.kind() == TargetKind::CustomAction => {
+                    return Err(invalid(format!(
+                        "{target} can't be an input, as running an action never runs anything \
+                         else again: name it in `after` to run it first"
+                    )));
+                }
+                Value::Target(target) => Argument::Object(ObjectRef::Target(target.clone())),
+                Value::Output(target, index) => {
+                    Argument::Object(ObjectRef::Output(target.clone(), *index))
+                }
                 Value::StreamFile(path) => Argument::StreamFile(path.clone()),
                 other => unreachable!("the signature allows no {} inputs", other.ty()),
             };
             if inputs.iter().any(|i| i.same_input(&input)) {
-                return Err(invalid(
-                    arg.span,
-                    format!("{} is given more than once", item.repr()),
-                ));
+                return Err(invalid(format!("{} is given more than once", item.repr())));
+            }
+            if let Argument::Object(object) = &input
+                && let Some(Argument::Object(other)) = inputs.iter().find(|i| match i {
+                    Argument::Object(other) => object.covers(other) || other.covers(object),
+                    _ => false,
+                })
+            {
+                let (part, whole) = if object.covers(other) {
+                    (other, object)
+                } else {
+                    (object, other)
+                };
+                return Err(invalid(format!(
+                    "{part} is given along with {whole}, which includes it"
+                )));
             }
             inputs.push(input);
         }
@@ -916,19 +1080,81 @@ pub fn define_custom_target(ctx: &mut Context<'_>, args: Args) -> Result<Value, 
         }
     }
 
+    let mut outputs: Vec<ObjectDecl> = Vec::new();
+    if let Some(arg) = args.keyword("outputs") {
+        for item in array(&arg.node) {
+            let Value::Object(object) = item else {
+                unreachable!("the signature allows only objects, found {}", item.ty());
+            };
+            if outputs
+                .iter()
+                .any(|o| o.name == object.name && o.ty == object.ty && o.lib == object.lib)
+            {
+                return Err(invalid(
+                    arg.span,
+                    format!("{object} is given more than once"),
+                ));
+            }
+            outputs.push((**object).clone());
+        }
+        if outputs.is_empty() {
+            return Err(invalid(
+                arg.span,
+                "a custom target must create at least one object: for a command that creates \
+                 none, use `custom_action`"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    let custom = Custom {
+        command,
+        params,
+        inputs,
+        outputs,
+        after: after(&args, CUSTOM_AFTER_HINT)?,
+    };
+    let definition = match kind {
+        TargetKind::CustomTarget => Definition::CustomTarget(custom),
+        _ => Definition::CustomAction(custom),
+    };
     let target = ctx.build.define(Target {
         name,
         lib,
-        definition: Definition::CustomTarget(CustomTarget {
-            command,
-            params,
-            creates,
-            inputs,
-        }),
+        definition,
         scope: ctx.scope,
         span: args.span,
     })?;
     Ok(Value::Target(target))
+}
+
+/// `object(name, type, library =)`: an object a custom target creates, for
+/// its `outputs`. `type` is named as CL does without the `*`, as in
+/// `file`, `dtaara` or `msgf`.
+pub fn object(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    let name = object_name(&args.positional[0])?;
+    let type_arg = &args.positional[1];
+    let word = string(&type_arg.node);
+    let ty = ObjectType::from_word(word).ok_or_else(|| {
+        let hint = if let Some(ty) = ObjectType::from_cl(word) {
+            format!("write the type as {:?}, not {word:?}", ty.word())
+        } else if word.eq_ignore_ascii_case("table") {
+            "an SQL table is a \"file\", and *TBL a \"tbl\"".to_owned()
+        } else {
+            "types are written as CL names them without the `*`, such as \"file\", \"dtaara\" \
+             or \"msgf\""
+                .to_owned()
+        };
+        invalid(
+            type_arg.span,
+            format!("{word:?} is not an object type: {hint}"),
+        )
+    })?;
+    Ok(Value::Object(Rc::new(ObjectDecl {
+        name,
+        ty,
+        lib: library(&args)?,
+    })))
 }
 
 /// `stream_file(path)`: a stream file, for a custom target's parameters or
@@ -1046,34 +1272,99 @@ fn library(args: &Args) -> Result<Option<Rc<str>>, RuntimeError> {
     args.keyword("library").map(object_name).transpose()
 }
 
-/// The targets given with `files`, each once.
-fn files(args: &Args) -> Result<Vec<Rc<Target>>, RuntimeError> {
+/// The elements of an array the signature guarantees.
+fn array(value: &Value) -> &[Value] {
+    match value {
+        Value::Array(items) => items,
+        other => unreachable!(
+            "the signature should guarantee an array, found {}",
+            other.ty()
+        ),
+    }
+}
+
+/// The files given with `files`, each once: display files, and the files of
+/// custom targets, all of a target's when it is given itself.
+fn files(args: &Args) -> Result<Vec<ObjectRef>, RuntimeError> {
     let Some(arg) = args.keyword("files") else {
         return Ok(Vec::new());
     };
-    let Value::Array(items) = &arg.node else {
-        unreachable!(
-            "the signature should guarantee an array, found {}",
-            arg.node.ty()
-        );
+    let invalid = |message| invalid(arg.span, message);
+    let mut files: Vec<ObjectRef> = Vec::new();
+    let mut add = |file: ObjectRef| {
+        if files.iter().any(|f| f.same(&file)) {
+            return Err(invalid(format!("{file} is given more than once")));
+        }
+        files.push(file);
+        Ok(())
     };
-    let mut files: Vec<Rc<Target>> = Vec::new();
-    for item in items.iter() {
-        let Value::Target(file) = item else {
-            unreachable!("the signature allows only targets, found {}", item.ty());
-        };
-        if file.object_type() != Some("*FILE") {
-            return Err(invalid(
-                arg.span,
-                format!("{file} doesn't create a file: give it `creates = \"*FILE\"`"),
-            ));
+    for item in array(&arg.node) {
+        match item {
+            Value::Target(target) if target.kind() == TargetKind::CustomTarget => {
+                let mut any = false;
+                for (index, output) in target.outputs().iter().enumerate() {
+                    if output.ty == ObjectType::FILE {
+                        add(ObjectRef::Output(target.clone(), index))?;
+                        any = true;
+                    }
+                }
+                if !any {
+                    return Err(invalid(format!(
+                        "{target} creates no file: its outputs need one, such as \
+                         object({:?}, \"file\")",
+                        target.name.to_ascii_lowercase()
+                    )));
+                }
+            }
+            Value::Target(target) => add(ObjectRef::Target(target.clone()))?,
+            Value::Output(target, index) => {
+                let output = ObjectRef::Output(target.clone(), *index);
+                let ty = target.outputs()[*index].ty;
+                if ty != ObjectType::FILE {
+                    return Err(invalid(format!("{output} is a {ty}, not a file")));
+                }
+                add(output)?;
+            }
+            other => unreachable!("the signature allows no {} files", other.ty()),
         }
-        if files.iter().any(|f| Rc::ptr_eq(f, file)) {
-            return Err(invalid(arg.span, format!("{file} is given more than once")));
-        }
-        files.push(file.clone());
     }
     Ok(files)
+}
+
+/// Why a custom target can't be in a compile's `after`.
+const COMPILE_AFTER_HINT: &str = "name the files it creates in `files`";
+/// Why a custom target can't be in a custom target's or action's `after`.
+const CUSTOM_AFTER_HINT: &str = "name it, or the objects it creates, in `inputs`";
+
+/// The actions given with `after`, each once. A custom target isn't one,
+/// and `hint` says what to do instead.
+fn after(args: &Args, hint: &str) -> Result<Vec<Rc<Target>>, RuntimeError> {
+    let Some(arg) = args.keyword("after") else {
+        return Ok(Vec::new());
+    };
+    let mut actions: Vec<Rc<Target>> = Vec::new();
+    for item in array(&arg.node) {
+        let Value::Target(action) = item else {
+            unreachable!("the signature allows only targets, found {}", item.ty());
+        };
+        if action.kind() != TargetKind::CustomAction {
+            return Err(invalid(
+                arg.span,
+                format!(
+                    "{action} creates objects, so it can't be in `after`, which is for \
+                     actions: {hint}"
+                ),
+            ));
+        }
+        if actions.iter().any(|a| Rc::ptr_eq(a, action)) {
+            return Err(invalid(
+                arg.span,
+                format!("{action} is given more than once"),
+            ));
+        }
+        actions.push(action.clone());
+    }
+    Ok(actions)
 }
 
 fn include_dirs(args: &Args) -> Result<Vec<Rc<str>>, RuntimeError> {
@@ -1255,11 +1546,24 @@ fn options(arg: &Spanned<Value>, command: &Command) -> Result<Options, RuntimeEr
     Ok(options)
 }
 
-/// A custom target's parameter value. The targets and stream files it
+/// A custom target's parameter value. The objects and stream files it
 /// names must be among `inputs`.
 fn argument(value: &Value, inputs: &[Argument]) -> Result<Argument, String> {
     let argument = match value {
-        Value::Target(target) => Argument::Target(target.clone()),
+        Value::Target(target) if target.kind() == TargetKind::CustomAction => {
+            return Err(format!(
+                "{target} is an action, which creates no object to name"
+            ));
+        }
+        Value::Target(target) if target.outputs().len() > 1 => {
+            return Err(format!(
+                "{target} creates {} objects: name one, as in `[0]` for {}",
+                target.outputs().len(),
+                target.outputs()[0]
+            ));
+        }
+        Value::Target(target) => Argument::Object(ObjectRef::Target(target.clone())),
+        Value::Output(target, index) => Argument::Object(ObjectRef::Output(target.clone(), *index)),
         Value::StreamFile(path) => Argument::StreamFile(path.clone()),
         Value::Array(items) if items.is_empty() => return Err("a list can't be empty".to_owned()),
         Value::Array(items) => {
@@ -1271,17 +1575,20 @@ fn argument(value: &Value, inputs: &[Argument]) -> Result<Argument, String> {
         }
         other => return cl_value(other).map(Argument::Value),
     };
-    if !inputs.iter().any(|input| input.same_input(&argument)) {
+    let listed = inputs.iter().any(|input| {
+        input.same_input(&argument)
+            || match (input, &argument) {
+                (Argument::Object(input), Argument::Object(object)) => {
+                    // A custom target with one object, and that object.
+                    input.covers(object) || object.covers(input)
+                }
+                _ => false,
+            }
+    });
+    if !listed {
         return Err(format!(
             "{} isn't in `inputs`: list everything the command uses there",
             value.repr()
-        ));
-    }
-    if let Value::Target(target) = value
-        && target.object_type().is_none()
-    {
-        return Err(format!(
-            "{target} is an action, which creates no object to name"
         ));
     }
     Ok(argument)
@@ -1819,12 +2126,174 @@ mod tests {
         assert_eq!(params(&definition.options), ["RSTDSP(*yes)"]);
         // Implicit modules get the program's files.
         for target in [m, p, q] {
-            assert!(Rc::ptr_eq(&module(target).files[0], file), "{target}");
+            assert!(
+                Rc::ptr_eq(module(target).files[0].target(), file),
+                "{target}"
+            );
         }
         let Definition::BoundProgram(b) = &b.definition else {
             panic!("not a bound program");
         };
-        assert!(Rc::ptr_eq(&b.files[0], file));
+        assert!(Rc::ptr_eq(b.files[0].target(), file));
+    }
+
+    #[test]
+    fn after_actions() {
+        let build = build(
+            r#"a = custom_action("schema", "runsqlstm");
+               b = custom_action("views", "runsqlstm", after = [a]);
+               module("m", "m.rpgle", after = [a]);
+               program("p", "p.rpgle", "q.clle", after = [b, a]);
+               bound_program("bp", "bp.rpgle", after = [a]);
+               custom_target("t", "crtdtaara", outputs = [object("t", "dtaara")], after = [b]);"#,
+        );
+        let [a, b, m, p, q, _, bp, t] = build.targets() else {
+            panic!("{:?}", build.targets())
+        };
+        assert!(Rc::ptr_eq(&module(m).after[0], a));
+        // Implicit modules get the program's, in the order given.
+        for target in [p, q] {
+            let after = &module(target).after;
+            assert!(
+                Rc::ptr_eq(&after[0], b) && Rc::ptr_eq(&after[1], a),
+                "{target}"
+            );
+        }
+        let Definition::BoundProgram(bp) = &bp.definition else {
+            panic!("not a bound program");
+        };
+        assert!(Rc::ptr_eq(&bp.after[0], a));
+        let (Definition::CustomAction(b), Definition::CustomTarget(t)) =
+            (&b.definition, &t.definition)
+        else {
+            panic!("not custom");
+        };
+        assert!(Rc::ptr_eq(&b.after[0], a));
+        assert_eq!(t.after.len(), 1);
+    }
+
+    #[test]
+    fn after_errors() {
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "runsqlstm", outputs = [object("t", "file")]);
+                   module("m", "m.rpgle", after = [t]);"#
+            ),
+            "custom_target T creates objects, so it can't be in `after`, which is for actions: \
+             name the files it creates in `files`"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "crtdtaara", outputs = [object("t", "dtaara")]);
+                   custom_action("a", "x", after = [t]);"#
+            ),
+            "custom_target T creates objects, so it can't be in `after`, which is for actions: \
+             name it, or the objects it creates, in `inputs`"
+        );
+        assert_eq!(
+            error(r#"a = custom_action("a", "x"); module("m", "m.rpgle", after = [a, a]);"#),
+            "custom_action A is given more than once"
+        );
+        assert_eq!(
+            error(r#"d = display_file("d", "d.dspf"); module("m", "m.rpgle", after = [d]);"#),
+            "`module` expects `after[0]` to be custom_action, found display_file target"
+        );
+        assert_eq!(
+            error(r#"a = custom_action("a", "x"); display_file("d", "d.dspf", after = [a]);"#),
+            "`display_file` has no keyword argument `after`"
+        );
+    }
+
+    #[test]
+    fn custom_target_outputs() {
+        let (build, out) = run(
+            r#"t = custom_target("schema", "runsqlstm", library = "data",
+                   outputs = [object("category", "file"), object("counter", "dtaara"),
+                              object("Item", "file", library = "other")]);
+               println(t, t[0], t[2].type_name(), t[1] == t[1], t[1] == t[0]);
+               println(object("x", "msgf", library = "l"));
+               module("m", "m.rpgle", files = [t]);
+               module("n", "n.rpgle", files = [t[2]]);"#,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "<custom_target DATA/SCHEMA> <custom_target DATA/SCHEMA>[0] output true false\n\
+             object(\"X\", \"msgf\", library = \"L\")\n"
+        );
+        let [t, m, n] = build.targets() else {
+            panic!("{:?}", build.targets())
+        };
+        assert_eq!(
+            t.outputs()[2],
+            ObjectDecl {
+                name: "ITEM".into(),
+                ty: ObjectType::FILE,
+                lib: Some("OTHER".into())
+            }
+        );
+        // The target itself means all of its files.
+        let files: Vec<_> = module(m).files.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            files,
+            [
+                "<custom_target DATA/SCHEMA>[0]",
+                "<custom_target DATA/SCHEMA>[2]"
+            ]
+        );
+        assert_eq!(
+            module(n).files[0].to_string(),
+            "<custom_target DATA/SCHEMA>[2]"
+        );
+    }
+
+    #[test]
+    fn custom_target_inputs() {
+        let build = build(
+            r#"t = custom_target("t", "runsqlstm",
+                   outputs = [object("a", "file"), object("b", "file")]);
+               one = custom_target("one", "crtdtaara", outputs = [object("one", "dtaara")]);
+               sql = stream_file("g.sql");
+               custom_action("g", "grtobjaut", inputs = [t[1], one, sql],
+                   parameters = {"obj": [t[1], one], "f": sql});
+               custom_action("h", "x", inputs = [t, one[0]], parameters = {"a": t[0], "b": one});"#,
+        );
+        let Definition::CustomAction(g) = &build.targets()[2].definition else {
+            panic!("not an action");
+        };
+        let inputs: Vec<_> = g
+            .inputs
+            .iter()
+            .map(|input| match input {
+                Argument::Object(object) => object.to_string(),
+                Argument::StreamFile(path) => path.display().to_string(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            inputs,
+            ["<custom_target T>[1]", "<custom_target ONE>", "g.sql"]
+        );
+    }
+
+    #[test]
+    fn object_errors() {
+        assert_eq!(
+            error(r#"object("x", "*file");"#),
+            r#""*file" is not an object type: write the type as "file", not "*file""#
+        );
+        assert_eq!(
+            error(r#"object("x", "table");"#),
+            r#""table" is not an object type: an SQL table is a "file", and *TBL a "tbl""#
+        );
+        assert_eq!(
+            error(r#"object("x", "data_area");"#),
+            r#""data_area" is not an object type: types are written as CL names them without the `*`, such as "file", "dtaara" or "msgf""#
+        );
+        assert_eq!(
+            error(r#"object("too_long_name", "file");"#),
+            "`too_long_name` is not a valid object name: it is longer than 10 characters"
+        );
     }
 
     #[test]
@@ -1840,11 +2309,11 @@ mod tests {
         );
         assert_eq!(
             error(r#"d = display_file("d", "d.dspf"); module("m", "m.rpgle", files = [d, d]);"#),
-            "display_file D is given more than once"
+            "<display_file D> is given more than once"
         );
         assert_eq!(
             error(r#"m = module("m", "m.rpgle"); module("n", "n.rpgle", files = [m]);"#),
-            "`module` expects `files[0]` to be display_file or custom_target, found module target"
+            "`module` expects `files[0]` to be display_file, custom_target or output, found module target"
         );
         assert_eq!(
             error(r#"display_file("d", "d.dspf", files = []);"#),
@@ -1859,67 +2328,170 @@ mod tests {
     #[test]
     fn custom_target_errors() {
         assert_eq!(
-            error(r#"custom_target("t", "run sql");"#),
+            error(r#"custom_target("t", "run sql", outputs = [object("t", "file")]);"#),
             "`run sql` is not a valid command name: it may only contain letters, digits, `$`, `#`, `@` and `_`"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", creates = "file");"#),
-            "`file` is not an object type: it should look like `*FILE`"
+            error(r#"custom_target("t", "x");"#),
+            "`custom_target` requires the keyword argument `outputs`"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", parameters = {"a": 1, "A": 2});"#),
+            error(r#"custom_target("t", "x", outputs = []);"#),
+            "a custom target must create at least one object: for a command that creates none, \
+             use `custom_action`"
+        );
+        assert_eq!(
+            error(r#"custom_target("t", "x", outputs = ["t"]);"#),
+            "`custom_target` expects `outputs[0]` to be object, found string"
+        );
+        assert_eq!(
+            error(r#"custom_action("t", "x", outputs = [object("t", "file")]);"#),
+            "`custom_action` has no keyword argument `outputs`"
+        );
+        assert_eq!(
+            error(
+                r#"custom_target("t", "x", outputs = [object("t", "file"), object("T", "file")]);"#
+            ),
+            "object(\"T\", \"file\") is given more than once"
+        );
+        assert_eq!(
+            error(r#"custom_action("t", "x", parameters = {"a": 1, "A": 2});"#),
             "`A` is given more than once (parameter names ignore case)"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", parameters = {"text": "two words"});"#),
+            error(r#"custom_action("t", "x", parameters = {"text": "two words"});"#),
             "invalid value for `TEXT`: \"two words\" contains whitespace; use quoted(...) for text, \
              or an array for a list"
         );
         assert_eq!(
             error(
-                r#"a = custom_target("a", "x");
-                   custom_target("t", "x", inputs = [a], parameters = {"obj": a});"#
+                r#"a = custom_action("a", "x"); custom_action("t", "x", parameters = {"obj": a});"#
             ),
-            "invalid value for `OBJ`: custom_target A is an action, which creates no object to name"
+            "invalid value for `OBJ`: custom_action A is an action, which creates no object to name"
+        );
+        assert_eq!(
+            error(r#"a = custom_action("a", "x"); custom_action("t", "x", inputs = [a]);"#),
+            "custom_action A can't be an input, as running an action never runs anything else \
+             again: name it in `after` to run it first"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("a", "file"), object("b", "file")]);
+                   custom_action("g", "x", inputs = [t], parameters = {"obj": t});"#
+            ),
+            "invalid value for `OBJ`: custom_target T creates 2 objects: name one, as in `[0]` \
+             for object(\"A\", \"file\")"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("a", "file"), object("b", "file")]);
+                   custom_action("g", "x", inputs = [t[0]], parameters = {"obj": t[1]});"#
+            ),
+            "invalid value for `OBJ`: <custom_target T>[1] isn't in `inputs`: list everything the \
+             command uses there"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("a", "file")]);
+                   custom_action("g", "x", inputs = [t[0], t]);"#
+            ),
+            "<custom_target T>[0] is given along with <custom_target T>, which includes it"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("a", "file")]);
+                   custom_action("g", "x", inputs = [t[0], t[0]]);"#
+            ),
+            "<custom_target T>[0] is given more than once"
         );
         assert_eq!(
             error(
                 r#"m = module("m", "m.rpgle", library = "l");
-                   custom_target("t", "x", parameters = {"obj": [m]});"#
+                   custom_action("t", "x", parameters = {"obj": [m]});"#
             ),
             "invalid value for `OBJ`: <module L/M> isn't in `inputs`: list everything the \
              command uses there"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", parameters = {"f": stream_file("a.sql")});"#),
+            error(r#"custom_action("t", "x", parameters = {"f": stream_file("a.sql")});"#),
             "invalid value for `F`: stream_file(\"a.sql\") isn't in `inputs`: list everything \
              the command uses there"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", inputs = [stream_file("a"), stream_file("./a")]);"#),
+            error(r#"custom_action("t", "x", inputs = [stream_file("a"), stream_file("./a")]);"#),
             "stream_file(\"a\") is given more than once"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", parameters = {"obj": [[]]});"#),
+            error(r#"custom_action("t", "x", parameters = {"obj": [[]]});"#),
             "invalid value for `OBJ`: a list can't be empty"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", parameters = {"obj": {}});"#),
-            "`custom_target` expects `parameters[\"obj\"]` to be parameter value, found dict"
+            error(r#"custom_action("t", "x", parameters = {"obj": {}});"#),
+            "`custom_action` expects `parameters[\"obj\"]` to be parameter value, found dict"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", inputs = ["a.sql"]);"#),
-            "`custom_target` expects `inputs[0]` to be target or stream_file, found string"
+            error(r#"custom_action("t", "x", inputs = ["a.sql"]);"#),
+            "`custom_action` expects `inputs[0]` to be target or output or stream_file, found string"
         );
         assert_eq!(
             error(
-                r#"t = custom_target("t", "x", creates = "*dtaara"); module("m", "m.rpgle", files = [t]);"#
+                r#"t = custom_target("t", "x", outputs = [object("t", "dtaara")]);
+                   module("m", "m.rpgle", files = [t]);"#
             ),
-            "custom_target T doesn't create a file: give it `creates = \"*FILE\"`"
+            "custom_target T creates no file: its outputs need one, such as object(\"t\", \"file\")"
         );
         assert_eq!(
-            error(r#"custom_target("t", "x", creates = "*file"); display_file("t", "t.dspf");"#),
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("a", "file"), object("b", "dtaara")]);
+                   module("m", "m.rpgle", files = [t[1]]);"#
+            ),
+            "<custom_target T>[1] is a dtaara, not a file"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("a", "file")]);
+                   module("m", "m.rpgle", files = [t, t[0]]);"#
+            ),
+            "<custom_target T>[0] is given more than once"
+        );
+        assert_eq!(
+            error(r#"t = custom_target("t", "x", outputs = [object("a", "file")]); t[1];"#),
+            "index 1 is out of bounds for custom_target T, which creates 1 object"
+        );
+        assert_eq!(
+            error(r#"t = custom_target("t", "x", outputs = [object("a", "file")]); t[0] = 1;"#),
+            "expected array or dict, found target"
+        );
+        assert_eq!(
+            error(r#"d = display_file("d", "d.dspf"); d[0];"#),
+            "expected array, dict or custom_target, found target"
+        );
+        // Objects are checked against every target's.
+        assert_eq!(
+            error(
+                r#"custom_target("t", "x", outputs = [object("t", "file")]);
+                   display_file("t", "t.dspf");"#
+            ),
             "display_file `T` is already defined"
+        );
+        assert_eq!(
+            error(
+                r#"display_file("d", "d.dspf");
+                   custom_target("t", "x", outputs = [object("d", "file")]);"#
+            ),
+            "file `D` is already defined"
+        );
+        assert_eq!(
+            error(
+                r#"custom_target("t", "x", outputs = [object("a", "file")]);
+                   custom_action("T", "x");"#
+            ),
+            "custom_action `T` is already defined"
+        );
+        // A custom target's name only identifies it.
+        build(
+            r#"display_file("t", "t.dspf");
+               custom_target("t", "x", outputs = [object("a", "file")]);"#,
         );
         assert_eq!(error(r#"stream_file("");"#), "a path can't be empty");
     }

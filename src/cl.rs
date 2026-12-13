@@ -455,6 +455,147 @@ impl fmt::Display for Language {
     }
 }
 
+/// A type of object that lives in a library. Build files name it as CL
+/// does without the `*`, as in `dtaara`: the `*` marks a special value,
+/// which only appears in the parameters of commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjectType {
+    word: &'static str,
+    /// As CL writes it, as in `*DTAARA`.
+    cl: &'static str,
+}
+
+impl ObjectType {
+    pub const MODULE: ObjectType = ObjectType::of("module", "*MODULE");
+    pub const PROGRAM: ObjectType = ObjectType::of("pgm", "*PGM");
+    pub const SERVICE_PROGRAM: ObjectType = ObjectType::of("srvpgm", "*SRVPGM");
+    pub const COMMAND: ObjectType = ObjectType::of("cmd", "*CMD");
+    pub const FILE: ObjectType = ObjectType::of("file", "*FILE");
+
+    const fn of(word: &'static str, cl: &'static str) -> Self {
+        Self { word, cl }
+    }
+
+    /// The type a build file names `word`.
+    pub fn from_word(word: &str) -> Option<Self> {
+        OBJECT_TYPES.iter().copied().find(|ty| ty.word == word)
+    }
+
+    /// The type CL names `cl`, as in `*DTAARA`, ignoring case.
+    pub fn from_cl(cl: &str) -> Option<Self> {
+        OBJECT_TYPES
+            .iter()
+            .copied()
+            .find(|ty| ty.cl.eq_ignore_ascii_case(cl))
+    }
+
+    /// The type of an object whose IFS path ends in `extension`, as in
+    /// `DTAARA` for `/QSYS.LIB/L.LIB/X.DTAARA`, ignoring case.
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        OBJECT_TYPES
+            .iter()
+            .copied()
+            .find(|ty| ty.extension().eq_ignore_ascii_case(extension))
+    }
+
+    /// The word build files name it with, as in `dtaara`.
+    pub const fn word(self) -> &'static str {
+        self.word
+    }
+
+    /// The type as CL writes it, as in `*DTAARA`.
+    pub const fn as_cl(self) -> &'static str {
+        self.cl
+    }
+
+    /// The extension of the object in IFS paths, as in `DTAARA`.
+    pub fn extension(self) -> &'static str {
+        &self.cl[1..]
+    }
+}
+
+/// Displays the word, as in `dtaara`.
+impl fmt::Display for ObjectType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.word)
+    }
+}
+
+/// The types of object a custom target can create: those that live in a
+/// library other than QSYS, which leaves out libraries, user profiles and
+/// configuration descriptions, as well as stream files, directories,
+/// documents and folders. Each is named as CL names it, without the `*`
+/// and in lowercase, as in `dtaara`.
+static OBJECT_TYPES: &[ObjectType] = &[
+    ObjectType::of("alrtbl", "*ALRTBL"),
+    ObjectType::of("bnddir", "*BNDDIR"),
+    ObjectType::of("chtfmt", "*CHTFMT"),
+    ObjectType::of("cld", "*CLD"),
+    ObjectType::of("cls", "*CLS"),
+    ObjectType::COMMAND,
+    ObjectType::of("crqd", "*CRQD"),
+    ObjectType::of("csi", "*CSI"),
+    ObjectType::of("cspmap", "*CSPMAP"),
+    ObjectType::of("csptbl", "*CSPTBL"),
+    ObjectType::of("dtaara", "*DTAARA"),
+    ObjectType::of("dtadct", "*DTADCT"),
+    ObjectType::of("dtaq", "*DTAQ"),
+    ObjectType::of("edtd", "*EDTD"),
+    ObjectType::of("fct", "*FCT"),
+    ObjectType::FILE,
+    ObjectType::of("fntrsc", "*FNTRSC"),
+    ObjectType::of("fnttbl", "*FNTTBL"),
+    ObjectType::of("formdf", "*FORMDF"),
+    ObjectType::of("ftr", "*FTR"),
+    ObjectType::of("gss", "*GSS"),
+    ObjectType::of("igcdct", "*IGCDCT"),
+    ObjectType::of("igcsrt", "*IGCSRT"),
+    ObjectType::of("igctbl", "*IGCTBL"),
+    ObjectType::of("imgclg", "*IMGCLG"),
+    ObjectType::of("jobd", "*JOBD"),
+    ObjectType::of("jobq", "*JOBQ"),
+    ObjectType::of("jrn", "*JRN"),
+    ObjectType::of("jrnrcv", "*JRNRCV"),
+    ObjectType::of("locale", "*LOCALE"),
+    ObjectType::of("meddfn", "*MEDDFN"),
+    ObjectType::of("menu", "*MENU"),
+    ObjectType::of("mgtcol", "*MGTCOL"),
+    ObjectType::MODULE,
+    ObjectType::of("msgf", "*MSGF"),
+    ObjectType::of("msgq", "*MSGQ"),
+    ObjectType::of("nodgrp", "*NODGRP"),
+    ObjectType::of("nodl", "*NODL"),
+    ObjectType::of("outq", "*OUTQ"),
+    ObjectType::of("ovl", "*OVL"),
+    ObjectType::of("pagdfn", "*PAGDFN"),
+    ObjectType::of("pagseg", "*PAGSEG"),
+    ObjectType::of("pdfmap", "*PDFMAP"),
+    ObjectType::of("pdg", "*PDG"),
+    ObjectType::PROGRAM,
+    ObjectType::of("pnlgrp", "*PNLGRP"),
+    ObjectType::of("prddfn", "*PRDDFN"),
+    ObjectType::of("prdlod", "*PRDLOD"),
+    ObjectType::of("psfcfg", "*PSFCFG"),
+    ObjectType::of("qmform", "*QMFORM"),
+    ObjectType::of("qmqry", "*QMQRY"),
+    ObjectType::of("qrydfn", "*QRYDFN"),
+    ObjectType::of("rct", "*RCT"),
+    ObjectType::of("sbsd", "*SBSD"),
+    ObjectType::of("schidx", "*SCHIDX"),
+    ObjectType::of("spadct", "*SPADCT"),
+    ObjectType::of("sqlpkg", "*SQLPKG"),
+    ObjectType::of("sqludt", "*SQLUDT"),
+    ObjectType::of("sqlxsr", "*SQLXSR"),
+    ObjectType::SERVICE_PROGRAM,
+    ObjectType::of("ssnd", "*SSND"),
+    ObjectType::of("tbl", "*TBL"),
+    ObjectType::of("usridx", "*USRIDX"),
+    ObjectType::of("usrq", "*USRQ"),
+    ObjectType::of("usrspc", "*USRSPC"),
+    ObjectType::of("vldl", "*VLDL"),
+    ObjectType::of("wscst", "*WSCST"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +665,36 @@ mod tests {
         assert!(CRTSQLRPGI.check("COMPILEOPT", &raw("*none")).is_ok());
         // CRTPGM's OPTION has no events file.
         assert!(CRTPGM.check("OPTION", &option).is_ok());
+    }
+
+    #[test]
+    fn object_types() {
+        for (i, ty) in OBJECT_TYPES.iter().enumerate() {
+            let word = ty.word();
+            assert_eq!(word, ty.as_cl()[1..].to_ascii_lowercase());
+            assert!(
+                ty.as_cl().starts_with('*')
+                    && ty.as_cl()[1..]
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            );
+            assert!(
+                OBJECT_TYPES[..i]
+                    .iter()
+                    .all(|t| t.word != ty.word && t.cl != ty.cl),
+                "{word}"
+            );
+        }
+        assert!(OBJECT_TYPES.is_sorted_by_key(|ty| ty.word));
+        assert_eq!(
+            ObjectType::from_word("dtaara").map(ObjectType::as_cl),
+            Some("*DTAARA")
+        );
+        assert_eq!(
+            ObjectType::from_cl("*dtaara").map(ObjectType::word),
+            Some("dtaara")
+        );
+        assert_eq!(ObjectType::from_extension("FILE"), Some(ObjectType::FILE));
+        assert_eq!(ObjectType::from_word("*file"), None);
     }
 }

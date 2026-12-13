@@ -22,6 +22,7 @@ use crate::ast::{Arg, Ast, BinaryOp, Block, Expr, ExprKind, Spanned, Stmt, StmtK
 use crate::parser::parse_file;
 use crate::source::{Source, Sources, Span};
 use builtins::{Args, Call, Context, Intrinsic};
+use target::TargetKind;
 use value::to_index;
 
 type Result<T, E = RuntimeError> = std::result::Result<T, E>;
@@ -471,11 +472,13 @@ struct Step {
 enum Key {
     Index(usize),
     Name(Rc<str>),
+    /// One of a custom target's objects.
+    Output(usize),
 }
 
 impl Key {
-    /// Arrays are indexed by numbers and dicts by strings; nothing else can
-    /// be indexed.
+    /// Arrays and custom targets are indexed by numbers, and dicts by
+    /// strings; nothing else can be indexed.
     fn new(container: &Value, container_span: Span, key: &Value, key_span: Span) -> Result<Self> {
         let mismatch = |expected| RuntimeError::TypeMismatch {
             expected,
@@ -487,8 +490,14 @@ impl Key {
             (Value::Array(_), _) => Err(mismatch("number")),
             (Value::Dict(_), Value::Str(name)) => Ok(Key::Name(name.clone())),
             (Value::Dict(_), _) => Err(mismatch("string")),
+            (Value::Target(target), Value::Num(n)) if target.kind() == TargetKind::CustomTarget => {
+                to_index(*n, key_span).map(Key::Output)
+            }
+            (Value::Target(target), _) if target.kind() == TargetKind::CustomTarget => {
+                Err(mismatch("number"))
+            }
             _ => Err(RuntimeError::TypeMismatch {
-                expected: "array or dict",
+                expected: "array, dict or custom_target",
                 found: container.ty(),
                 span: container_span,
             }),
@@ -512,6 +521,20 @@ fn element(container: &Value, key: Key, span: Span) -> Result<Value> {
             .get(&key)
             .cloned()
             .ok_or(RuntimeError::MissingKey { key, span }),
+        (Value::Target(target), Key::Output(index)) => {
+            let len = target.outputs().len();
+            if index < len {
+                Ok(Value::Output(target.clone(), index))
+            } else {
+                let objects = if len == 1 { "object" } else { "objects" };
+                Err(RuntimeError::InvalidArgument {
+                    message: format!(
+                        "index {index} is out of bounds for {target}, which creates {len} {objects}"
+                    ),
+                    span,
+                })
+            }
+        }
         _ => unreachable!("`Key::new` checks the container type"),
     }
 }
@@ -540,6 +563,11 @@ fn element_mut<'v>(container: &'v mut Value, step: &Step, insert: bool) -> Resul
             }
             Ok(Rc::make_mut(entries).entry(key).or_insert(Value::Nil))
         }
+        (container, Key::Output(_)) => Err(RuntimeError::TypeMismatch {
+            expected: "array or dict",
+            found: container.ty(),
+            span: step.container_span,
+        }),
         _ => unreachable!("`Key::new` checks the container type"),
     }
 }
@@ -854,7 +882,10 @@ mod tests {
             "index must be a non-negative whole number, found 0.5"
         );
         assert_eq!(error(r#"x = {}; x["k"];"#), r#"no entry with key "k""#);
-        assert_eq!(error("1[0];"), "expected array or dict, found number");
+        assert_eq!(
+            error("1[0];"),
+            "expected array, dict or custom_target, found number"
+        );
         assert_eq!(error(r#"[1]["a"];"#), "expected number, found string");
         assert_eq!(error("1();"), "number is not callable");
         assert_eq!(error("(1).foo;"), "number has no property `foo`");

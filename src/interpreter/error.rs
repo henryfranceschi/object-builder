@@ -3,7 +3,6 @@ use std::rc::Rc;
 
 use super::builtins::Arity;
 use super::schema::{Mismatch, MismatchKind};
-use super::target::TargetKind;
 use super::value::Type;
 use crate::ast::BinaryOp;
 use crate::diagnostic::Diagnostic;
@@ -88,7 +87,9 @@ pub enum RuntimeError {
     },
     /// A target defined with the same kind, name and library as an earlier one.
     DuplicateTarget {
-        kind: TargetKind,
+        /// What it is, such as `module`, or for one of a custom target's
+        /// objects, its type, such as `file`.
+        what: Rc<str>,
         name: Rc<str>,
         lib: Option<Rc<str>>,
         span: Span,
@@ -232,10 +233,10 @@ impl fmt::Display for RuntimeError {
                 f.write_str("can only assign to a variable or an element of one")
             }
             Self::DuplicateTarget {
-                kind, name, lib, ..
+                what, name, lib, ..
             } => match lib {
-                Some(lib) => write!(f, "{kind} `{lib}/{name}` is already defined"),
-                None => write!(f, "{kind} `{name}` is already defined"),
+                Some(lib) => write!(f, "{what} `{lib}/{name}` is already defined"),
+                None => write!(f, "{what} `{name}` is already defined"),
             },
             Self::DuplicateDefault { keyword, .. } => {
                 write!(f, "the default `{keyword}` is already set")

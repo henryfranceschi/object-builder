@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::builtins::Builtin;
 use super::error::RuntimeError;
-use super::target::Target;
+use super::target::{ObjectDecl, Target};
 use crate::source::Span;
 
 pub type Dict = BTreeMap<Rc<str>, Value>;
@@ -34,6 +34,12 @@ pub enum Value {
     /// `quoted(s)`.
     Quoted(Rc<str>),
     Target(Rc<Target>),
+    /// An object a custom target creates, made by `object(name, type)` for
+    /// its `outputs`.
+    Object(Rc<ObjectDecl>),
+    /// One of the objects a custom target creates, by its position in
+    /// `outputs`, as in `t[0]`.
+    Output(Rc<Target>, usize),
     /// A stream file a custom target's command reads, made by
     /// `stream_file(path)`: the path relative to the root build file's
     /// directory, or absolute.
@@ -59,6 +65,8 @@ pub enum Type {
     Dict,
     Quoted,
     Target,
+    Object,
+    Output,
     StreamFile,
     Function,
     Method,
@@ -75,6 +83,8 @@ impl Type {
             Type::Dict => "dict",
             Type::Quoted => "quoted",
             Type::Target => "target",
+            Type::Object => "object",
+            Type::Output => "output",
             Type::StreamFile => "stream_file",
             Type::Function => "function",
             Type::Method => "method",
@@ -107,6 +117,8 @@ impl Value {
             Value::Dict(_) => Type::Dict,
             Value::Quoted(_) => Type::Quoted,
             Value::Target(_) => Type::Target,
+            Value::Object(_) => Type::Object,
+            Value::Output(..) => Type::Output,
             Value::StreamFile(_) => Type::StreamFile,
             Value::Function(_) => Type::Function,
             Value::Method(_) => Type::Method,
@@ -123,7 +135,12 @@ impl Value {
             Value::Str(s) | Value::Quoted(s) => !s.is_empty(),
             Value::Array(items) => !items.is_empty(),
             Value::Dict(entries) => !entries.is_empty(),
-            Value::Target(_) | Value::StreamFile(_) | Value::Function(_) | Value::Method(_) => true,
+            Value::Target(_)
+            | Value::Object(_)
+            | Value::Output(..)
+            | Value::StreamFile(_)
+            | Value::Function(_)
+            | Value::Method(_) => true,
         }
     }
 
@@ -135,8 +152,8 @@ impl Value {
     }
 }
 
-/// Structural equality. Targets, functions and methods are equal only to
-/// themselves.
+/// Structural equality. Targets, their outputs, functions and methods are
+/// equal only to themselves.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -148,6 +165,8 @@ impl PartialEq for Value {
             (Value::Dict(a), Value::Dict(b)) => a == b,
             (Value::Quoted(a), Value::Quoted(b)) => a == b,
             (Value::Target(a), Value::Target(b)) => Rc::ptr_eq(a, b),
+            (Value::Object(a), Value::Object(b)) => a == b,
+            (Value::Output(a, i), Value::Output(b, j)) => Rc::ptr_eq(a, b) && i == j,
             (Value::StreamFile(a), Value::StreamFile(b)) => a == b,
             (Value::Function(a), Value::Function(b)) => ptr::eq(*a, *b),
             (Value::Method(a), Value::Method(b)) => {
@@ -198,6 +217,8 @@ impl fmt::Display for Repr<'_> {
             }
             Value::Quoted(s) => write!(f, "quoted({s:?})"),
             Value::Target(target) => write!(f, "<{target}>"),
+            Value::Object(object) => write!(f, "{object}"),
+            Value::Output(target, index) => write!(f, "<{target}>[{index}]"),
             Value::StreamFile(path) => write!(f, "stream_file({:?})", path.display().to_string()),
             Value::Function(builtin) => write!(f, "<function {}>", builtin.name),
             Value::Method(method) => {

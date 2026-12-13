@@ -1,7 +1,8 @@
 //! `ob step`: runs one step of a generated ninja build on the IBM i.
 //!
 //! ```text
-//! ob step --target <object path> [--curlib <lib>] [--source <path> --source-member <member path>]
+//! ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>]
+//!         [--source <path> --source-member <member path>]
 //!         [--events <member path> --depfile <path>] -- <CL command>
 //! ```
 //!
@@ -10,6 +11,11 @@
 //! job of its own, which inherits that library list. For a compile, it then copies the events member to a stream
 //! file next to the depfile and writes the depfile from it, naming
 //! `--target` as what depends on the files the compile read.
+//!
+//! For a command the build doesn't know, a custom target's, each `--output`
+//! is an object the command must create or change: if one is missing
+//! afterwards, or older than the step, the step fails, as ninja would
+//! otherwise run it again on every build.
 //!
 //! For a command that can't read stream files, `--source` is copied to
 //! `--source-member`, a member of a source file in QTEMP, which is created.
@@ -22,16 +28,22 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use crate::cl::ObjectType;
 use crate::evfevent;
 
 /// The arguments of `ob step`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Args {
-    pub target: String,
+    /// What ninja builds: the object, or the stamp file of a command that
+    /// creates nothing. `None` with `outputs`.
+    pub target: Option<String>,
     /// Whether to write `target` once the command succeeds, for a command
     /// that creates nothing.
     pub touch: bool,
+    /// The IFS paths of the objects the command must create or change.
+    pub outputs: Vec<String>,
     pub curlib: Option<String>,
     pub source_member: Option<SourceMember>,
     pub events: Option<Events>,
@@ -53,7 +65,7 @@ pub struct Events {
     pub depfile: PathBuf,
 }
 
-pub const USAGE: &str = "usage: ob step --target <object> [--touch] [--curlib <lib>] [--source <path> --source-member <member>] [--events <member> --depfile <path>] -- <CL command>";
+pub const USAGE: &str = "usage: ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>] [--source <path> --source-member <member>] [--events <member> --depfile <path>] -- <CL command>";
 
 impl Args {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
@@ -62,10 +74,19 @@ impl Args {
             (None, None, None, None, None);
         let (mut source, mut source_member) = (None, None);
         let mut touch = false;
+        let mut outputs = Vec::new();
         while let Some(arg) = args.next() {
             let slot = match arg.as_str() {
                 "--touch" => {
                     touch = true;
+                    continue;
+                }
+                "--output" => {
+                    let output = args.next().ok_or("`--output` needs a value")?;
+                    if output_name(&output).is_none() {
+                        return Err(format!("`{output}` is not the IFS path of an object"));
+                    }
+                    outputs.push(output);
                     continue;
                 }
                 "--target" => &mut target,
@@ -88,7 +109,13 @@ impl Args {
                     .ok_or_else(|| format!("`{arg}` needs a value"))?,
             );
         }
-        let target = target.ok_or("`--target` is required")?;
+        match (&target, outputs.is_empty()) {
+            (None, true) => return Err("`--target` or `--output` is required".to_owned()),
+            (Some(_), false) => {
+                return Err("`--target` and `--output` don't go together".to_owned());
+            }
+            _ => {}
+        }
         let command = command.ok_or("the CL command is required, after `--`")?;
         let events = match (member, depfile) {
             (Some(member), Some(depfile)) => Some(Events {
@@ -118,9 +145,13 @@ impl Args {
                 "`--touch` is for commands that create nothing, which have no events".to_owned(),
             );
         }
+        if target.is_none() && (touch || events.is_some()) {
+            return Err("`--touch` and `--events` need `--target`".to_owned());
+        }
         Ok(Self {
             target,
             touch,
+            outputs,
             curlib,
             source_member,
             events,
@@ -144,14 +175,17 @@ pub fn run(args: &Args) -> Result<bool, String> {
         }
         None => Job::Spawned,
     };
+    let start = SystemTime::now();
     if !cl(&args.command, job)? {
         return Ok(false);
     }
+    check_outputs(Path::new("/"), &args.outputs, start)?;
     if let Some(events) = &args.events {
-        write_depfile(&args.target, events)?;
+        let target = args.target.as_deref().expect("checked when parsed");
+        write_depfile(target, events)?;
     }
     if args.touch {
-        let target = Path::new(&args.target);
+        let target = Path::new(args.target.as_deref().expect("checked when parsed"));
         if let Some(dir) = target.parent() {
             fs::create_dir_all(dir)
                 .map_err(|err| format!("failed to create `{}`: {err}", dir.display()))?;
@@ -160,6 +194,57 @@ pub fn run(args: &Args) -> Result<bool, String> {
             .map_err(|err| format!("failed to write `{}`: {err}", target.display()))?;
     }
     Ok(true)
+}
+
+/// Checks that each of `outputs` exists under `root` and was changed since
+/// `start`, when the command began, to the second, the most some file
+/// systems keep.
+fn check_outputs(root: &Path, outputs: &[String], start: SystemTime) -> Result<(), String> {
+    let seconds = |time: SystemTime| {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    };
+    let (mut missing, mut unchanged) = (Vec::new(), Vec::new());
+    for output in outputs {
+        let name = output_name(output).expect("checked when parsed");
+        let path = root.join(output.trim_start_matches('/'));
+        match fs::metadata(path).and_then(|metadata| metadata.modified()) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => missing.push(name),
+            Err(err) => return Err(format!("can't read when {name} changed: {err}")),
+            Ok(modified) if seconds(modified) < seconds(start) => unchanged.push(name),
+            Ok(_) => {}
+        }
+    }
+    let mut problems = Vec::new();
+    if !missing.is_empty() {
+        problems.push(format!(
+            "the command succeeded but didn't create {}",
+            missing.join(", ")
+        ));
+    }
+    if !unchanged.is_empty() {
+        problems.push(format!(
+            "the command succeeded but didn't change {}, so ninja would run it again on every \
+             build: it must create or change each object in `outputs`",
+            unchanged.join(", ")
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// How messages name the object at `path`, `/QSYS.LIB/<lib>.LIB/<name>.<ext>`,
+/// e.g. `L/CATEGORY (file)`, or `None` if it is not such a path.
+fn output_name(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/QSYS.LIB/")?;
+    let (lib, object) = rest.split_once('/')?;
+    let lib = lib.strip_suffix(".LIB")?;
+    let (name, extension) = object.rsplit_once('.')?;
+    let ty = ObjectType::from_extension(extension)?;
+    (!lib.is_empty() && !name.is_empty()).then(|| format!("{lib}/{name} ({ty})"))
 }
 
 /// Creates the source file in QTEMP and copies the source to its member.
@@ -315,8 +400,9 @@ mod tests {
                 "CRT X"
             ]),
             Ok(Args {
-                target: "/t".into(),
+                target: Some("/t".into()),
                 touch: false,
+                outputs: Vec::new(),
                 curlib: None,
                 source_member: None,
                 events: Some(Events {
@@ -360,6 +446,50 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn outputs() {
+        let file = "/QSYS.LIB/L.LIB/CATEGORY.FILE";
+        let area = "/QSYS.LIB/L.LIB/COUNTER.DTAARA";
+        let args = parse(&[
+            "--curlib", "L", "--output", file, "--output", area, "--", "X",
+        ])
+        .unwrap();
+        assert_eq!(args.target, None);
+        assert_eq!(args.outputs, [file, area]);
+        assert_eq!(output_name(area).as_deref(), Some("L/COUNTER (dtaara)"));
+        assert!(parse(&["--target", "/t", "--output", file, "--", "X"]).is_err());
+        assert!(parse(&["--output", file, "--touch", "--", "X"]).is_err());
+        assert!(parse(&["--output", "/QSYS.LIB/L.LIB/X.NOPE", "--", "X"]).is_err());
+        assert!(parse(&["--", "X"]).is_err());
+    }
+
+    #[test]
+    fn checking_outputs() {
+        // Stand-ins for the objects, under a temporary directory.
+        let root = std::env::temp_dir().join(format!("ob-step-test-{}", std::process::id()));
+        fs::create_dir_all(root.join("QSYS.LIB/L.LIB")).unwrap();
+        fs::write(root.join("QSYS.LIB/L.LIB/OLD.FILE"), "").unwrap();
+        let outputs = [
+            "/QSYS.LIB/L.LIB/OLD.FILE".to_owned(),
+            "/QSYS.LIB/L.LIB/NEW.FILE".to_owned(),
+        ];
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        assert_eq!(
+            check_outputs(&root, &outputs[..1], SystemTime::UNIX_EPOCH),
+            Ok(())
+        );
+        assert_eq!(
+            check_outputs(&root, &outputs, later),
+            Err(
+                "the command succeeded but didn't create L/NEW (file); the command succeeded \
+                 but didn't change L/OLD (file), so ninja would run it again on every build: it \
+                 must create or change each object in `outputs`"
+                    .to_owned()
+            )
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -23,9 +23,11 @@
 //! `ob formats` rewrites only when they change: those are what a program
 //! checks when it opens the file, so other changes to it need no compile.
 //!
-//! A custom target that creates no object, an action, has a stamp file under
-//! `actions/` as its output, which `ob step --touch` writes when its command
-//! succeeds.
+//! A custom target's objects are all outputs of its one edge, and `ob step`
+//! fails if the command didn't create or change each of them, as ninja
+//! would otherwise run it again on every build. A custom action, which
+//! creates no object, has a stamp file under `actions/` as its output, which
+//! `ob step --touch` writes when its command succeeds.
 //!
 //! Each directory included with `subdir` gets a phony target named after it,
 //! e.g. `ninja products/pw`, which builds the objects its build files define
@@ -87,27 +89,38 @@ pub fn generate(graph: &Graph, setup: Setup<'_>) -> Result<String, Error> {
     writeln!(w, "  build_file = {}", value(&shell_quote(&build_file))?).unwrap();
 
     for external in &graph.externals {
-        if external.object.ty == ObjectType::ServiceProgram {
+        if external.object.ty == ObjectType::SERVICE_PROGRAM {
             writeln!(w).unwrap();
             signatures(w, &external.object)?;
         }
     }
-    // The build's own objects that other steps use through a stamp.
-    let mut stamped = vec![false; graph.steps.len()];
+    // The build's own objects that other steps use through a stamp, by
+    // step and object.
+    let mut stamped: Vec<Vec<bool>> = graph
+        .steps
+        .iter()
+        .map(|step| vec![false; step.objects().len()])
+        .collect();
     for step in &graph.steps {
         for &input in &step.inputs {
-            if let Input::Step(i) = input {
-                stamped[i] |= graph.steps[i].output.object().and_then(stamp).is_some();
+            let (i, objects) = match input {
+                Input::Step(i) => (i, 0..graph.steps[i].objects().len()),
+                Input::Object(i, j) => (i, j..j + 1),
+                Input::External(_) => continue,
+            };
+            for j in objects {
+                stamped[i][j] |= stamp(&graph.steps[i].objects()[j]).is_some();
             }
         }
     }
     for (step, stamped) in graph.steps.iter().zip(stamped) {
         writeln!(w).unwrap();
         self::step(w, graph, step)?;
-        if let Some(object) = step.output.object().filter(|_| stamped) {
-            match object.ty {
-                ObjectType::ServiceProgram => signatures(w, object)?,
-                _ => formats(w, object)?,
+        for (object, _) in step.objects().iter().zip(stamped).filter(|(_, s)| *s) {
+            if object.ty == ObjectType::SERVICE_PROGRAM {
+                signatures(w, object)?;
+            } else {
+                formats(w, object)?;
             }
         }
     }
@@ -117,7 +130,9 @@ pub fn generate(graph: &Graph, setup: Setup<'_>) -> Result<String, Error> {
     for group in &graph.groups {
         write!(w, "build {}: phony", path(&group.dir.to_string_lossy())?).unwrap();
         for &index in &group.steps {
-            write!(w, " {}", path(&graph.steps[index].output.path())?).unwrap();
+            for output in graph.steps[index].paths() {
+                write!(w, " {}", path(&output)?).unwrap();
+            }
         }
         writeln!(w).unwrap();
     }
@@ -152,17 +167,22 @@ rule formats
 ";
 
 fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
-    let output = step.output.path();
-    let description = format!("{} {}", step.command.name, step.output);
+    let outputs = step.paths();
+    let description = format!("{} {step}", step.command.name);
     // The target's library is the current one while it is built, so the
     // command finds objects it names without a library, such as the files a
     // program uses, in it.
-    let mut args = format!(
-        "--target {} --curlib {}",
-        shell_quote(&output),
-        shell_quote(step.output.lib())
-    );
-    if let Output::Action { .. } = step.output {
+    let curlib = format!("--curlib {}", shell_quote(&step.lib));
+    let mut args = if step.check_outputs {
+        let mut args = curlib;
+        for output in &outputs {
+            write!(args, " --output {}", shell_quote(output)).unwrap();
+        }
+        args
+    } else {
+        format!("--target {} {curlib}", shell_quote(&outputs[0]))
+    };
+    if step.output == Output::Action {
         // An action creates nothing, so `ob step` writes the target itself.
         args.push_str(" --touch");
     }
@@ -187,12 +207,12 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     inputs.extend(graph_inputs(graph, &step.inputs));
 
     let depfile = step.events.as_ref().map(|events| {
-        let object = step.output.object().expect("only compiles have events");
+        let object = &step.objects()[0];
         let depfile = format!(
             "deps/{}/{}.{}.d",
             object.lib,
             object.name,
-            object.ty.as_str().trim_start_matches('*')
+            object.ty.extension()
         );
         write!(
             args,
@@ -206,7 +226,11 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     write!(args, " -- {}", shell_quote(&step.command.to_string())).unwrap();
 
     let rule = if depfile.is_some() { "compile" } else { "bind" };
-    write!(w, "build {}: {rule}", path(&output)?).unwrap();
+    w.push_str("build");
+    for output in &outputs {
+        write!(w, " {}", path(output)?).unwrap();
+    }
+    write!(w, ": {rule}").unwrap();
     for input in &inputs {
         write!(w, " {}", path(input)?).unwrap();
     }
@@ -225,15 +249,17 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     Ok(())
 }
 
-/// What ninja knows `inputs` by: the object itself, or its stamp if it has
-/// one.
+/// What ninja knows `inputs` by: each object itself, or its stamp if it has
+/// one, or an action's stamp file.
 fn graph_inputs<'a>(graph: &'a Graph, inputs: &'a [Input]) -> impl Iterator<Item = String> + 'a {
-    inputs.iter().map(|&input| {
-        let output = graph.output(input);
-        output
-            .object()
-            .and_then(stamp)
-            .unwrap_or_else(|| output.path())
+    let used = |object: &Object| stamp(object).unwrap_or_else(|| object.path());
+    inputs.iter().flat_map(move |&input| match input {
+        Input::Step(i) => match &graph.steps[i].output {
+            Output::Objects(objects) => objects.iter().map(used).collect(),
+            Output::Action => graph.steps[i].paths(),
+        },
+        Input::Object(i, j) => vec![used(&graph.steps[i].objects()[j])],
+        Input::External(i) => vec![used(&graph.externals[i].object)],
     })
 }
 
@@ -275,8 +301,8 @@ fn stamp_edge(w: &mut String, object: &Object, rule: &str, what: &str) -> Result
 /// stamps.
 fn stamp(object: &Object) -> Option<String> {
     let kind = match object.ty {
-        ObjectType::ServiceProgram => "SRVPGM.sig",
-        ObjectType::File => "FILE.fmt",
+        ObjectType::SERVICE_PROGRAM => "SRVPGM.sig",
+        ObjectType::FILE => "FILE.fmt",
         _ => return None,
     };
     Some(format!("stamps/{}/{}.{kind}", object.lib, object.name))
@@ -548,30 +574,56 @@ mod tests {
             r#"defaults(library = "l");
                sql = stream_file("t.sql");
                t = custom_target("t", "runsqlstm", inputs = [sql], parameters = {"srcstmf": sql},
-                                 creates = "*file");
-               g = custom_target("grant", "grtobjaut", inputs = [t],
-                                 parameters = {"obj": t, "objtype": "*file"});
-               custom_target("after", "dspobjd", inputs = [g]);
-               program("p", "p.sqlrpgle", files = [t]);"#,
+                                 outputs = [object("t", "file"), object("u", "file"),
+                                            object("n", "dtaara")]);
+               g = custom_action("grant", "grtobjaut", inputs = [t[0]],
+                                 parameters = {"obj": t[0], "objtype": "*file"});
+               custom_action("all", "x", inputs = [t]);
+               custom_action("after", "dspobjd", after = [g]);
+               program("p", "p.sqlrpgle", files = [t[1]]);"#,
         )
         .unwrap();
+        // All its objects come from one edge, which checks them; those used
+        // through a stamp get one.
         assert!(ninja.contains(
-            "\nbuild /QSYS.LIB/L.LIB/T.FILE: bind /proj/t.sql\n  \
+            "\nbuild /QSYS.LIB/L.LIB/T.FILE /QSYS.LIB/L.LIB/U.FILE /QSYS.LIB/L.LIB/N.DTAARA: \
+             bind /proj/t.sql\n  \
              description = RUNSQLSTM L/T\n  \
-             args = --target /QSYS.LIB/L.LIB/T.FILE --curlib L \
-             -- 'RUNSQLSTM SRCSTMF('\\''/proj/t.sql'\\'')'\n\
-             build stamps/L/T.FILE.fmt: formats /QSYS.LIB/L.LIB/T.FILE\n"
+             args = --curlib L --output /QSYS.LIB/L.LIB/T.FILE --output /QSYS.LIB/L.LIB/U.FILE \
+             --output /QSYS.LIB/L.LIB/N.DTAARA -- 'RUNSQLSTM SRCSTMF('\\''/proj/t.sql'\\'')'\n\
+             build stamps/L/T.FILE.fmt: formats /QSYS.LIB/L.LIB/T.FILE\n  \
+             description = Checking the record formats of L/T\n  \
+             args = --object L/T --stamp stamps/L/T.FILE.fmt\n\
+             build stamps/L/U.FILE.fmt: formats /QSYS.LIB/L.LIB/U.FILE\n"
         ));
-        // Like a compile, it uses the file through its record formats.
+        // Like a compile, it uses a file through its record formats.
         assert!(ninja.contains(
             "\nbuild actions/L/GRANT: bind stamps/L/T.FILE.fmt\n  \
              description = GRTOBJAUT L/GRANT\n  \
              args = --target actions/L/GRANT --curlib L --touch \
              -- 'GRTOBJAUT OBJ(L/T) OBJTYPE(*file)'\n"
         ));
-        assert!(ninja.contains("\nbuild actions/L/AFTER: bind actions/L/GRANT\n"));
         assert!(ninja.contains(
-            "\nbuild /QSYS.LIB/L.LIB/P.MODULE: compile /proj/p.sqlrpgle stamps/L/T.FILE.fmt\n"
+            "\nbuild actions/L/ALL: bind stamps/L/T.FILE.fmt stamps/L/U.FILE.fmt \
+             /QSYS.LIB/L.LIB/N.DTAARA\n"
+        ));
+        assert!(ninja.contains("\nbuild actions/L/AFTER: bind || actions/L/GRANT\n"));
+        assert!(ninja.contains(
+            "\nbuild /QSYS.LIB/L.LIB/P.MODULE: compile /proj/p.sqlrpgle stamps/L/U.FILE.fmt\n"
+        ));
+    }
+
+    /// A compile waits for the actions in `after`, without depending on them.
+    #[test]
+    fn after_action() {
+        let ninja = generate_src(
+            r#"defaults(library = "l");
+               a = custom_action("schema", "runsqlstm");
+               module("m", "m.rpgle", after = [a]);"#,
+        )
+        .unwrap();
+        assert!(ninja.contains(
+            "\nbuild /QSYS.LIB/L.LIB/M.MODULE: compile /proj/m.rpgle || actions/L/SCHEMA\n"
         ));
     }
 }
