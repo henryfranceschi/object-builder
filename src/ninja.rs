@@ -515,6 +515,26 @@ mod tests {
         assert!(!ninja.contains("stamps/L/T."));
     }
 
+    /// A custom target's service program gets a stamp of its signatures
+    /// when a program binds it, and its module is used itself.
+    #[test]
+    fn bound_custom_target_objects() {
+        let ninja = generate_src(
+            r#"defaults(library = "l");
+               t = custom_target("t", "x",
+                   outputs = [object("s", "srvpgm"), object("m", "module")]);
+               program("p", "p.rpgle", bind = [t]);"#,
+        )
+        .unwrap();
+        assert!(
+            ninja.contains("\nbuild stamps/L/S.SRVPGM.sig: signatures /QSYS.LIB/L.LIB/S.SRVPGM\n")
+        );
+        assert!(ninja.contains(
+            "\nbuild /QSYS.LIB/L.LIB/P.PGM: bind /QSYS.LIB/L.LIB/P.MODULE \
+             /QSYS.LIB/L.LIB/M.MODULE stamps/L/S.SRVPGM.sig\n"
+        ));
+    }
+
     /// A command is compiled like a module, for its events, and its programs
     /// are order-only inputs: changing them doesn't create it again.
     #[test]

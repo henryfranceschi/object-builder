@@ -127,15 +127,16 @@ pub struct Module {
 
 #[derive(Debug)]
 pub struct Program {
-    /// Module targets: those compiled from the sources, then those in `bind`,
-    /// in the order given.
-    pub modules: Vec<Rc<Target>>,
-    /// Service program targets in `bind`, in the order given.
-    pub service_programs: Vec<Rc<Target>>,
+    /// Modules: those compiled from the sources, then those in `bind`, in
+    /// the order given, each a module target or a custom target's module.
+    pub modules: Vec<ObjectRef>,
+    /// Service programs in `bind`, in the order given, each a service
+    /// program target or a custom target's service program.
+    pub service_programs: Vec<ObjectRef>,
     /// The module whose program entry procedure starts the program, one of
     /// `modules`, or `None` for the first that has one. Always `None` for a
     /// service program.
-    pub entry_module: Option<Rc<Target>>,
+    pub entry_module: Option<ObjectRef>,
     /// Parameters for CRTPGM or CRTSRVPGM.
     pub options: Options,
     /// The path of the binder source stream file giving a service program's
@@ -529,12 +530,19 @@ const AFTER: Field = Field::optional(
         ]),
     )),
 );
+/// Custom targets and their objects must be modules or service programs,
+/// which [`bound`] checks.
 const BIND: Field = Field::optional(
     "bind",
-    Schema::Array(&Schema::Union(&[
-        Schema::Target(TargetKind::Module),
-        Schema::Target(TargetKind::ServiceProgram),
-    ])),
+    Schema::Array(&Schema::Named(
+        "module, service_program, custom_target or output",
+        &Schema::Union(&[
+            Schema::Target(TargetKind::Module),
+            Schema::Target(TargetKind::ServiceProgram),
+            Schema::Target(TargetKind::CustomTarget),
+            Schema::Type(Type::Output),
+        ]),
+    )),
 );
 
 /// Options for each language, in the order of [`Language::ALL`].
@@ -566,7 +574,15 @@ pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<7, 13>([
     Field::optional("options", OPTIONS),
     Field::optional(
         "entry_module",
-        Schema::Union(&[STR, Schema::Target(TargetKind::Module)]),
+        Schema::Named(
+            "string, module, custom_target or output",
+            &Schema::Union(&[
+                STR,
+                Schema::Target(TargetKind::Module),
+                Schema::Target(TargetKind::CustomTarget),
+                Schema::Type(Type::Output),
+            ]),
+        ),
     ),
 ]);
 
@@ -757,14 +773,17 @@ fn define_compiled(
 /// Each source becomes a module named after the file, in the program's
 /// library, with the program's include directories, files and `after`, and its
 /// options for the source's language. Modules in `bind` are bound by copy after those, and
-/// service programs by reference.
+/// service programs by reference. `bind` can also name a custom target's
+/// modules and service programs, or the custom target itself for all of them,
+/// in the order of its outputs.
 ///
 /// The order given is kept, as the binder depends on it: the entry procedure
 /// comes from the first module that has one (`ENTMOD(*FIRST)`), and imports
 /// are resolved in the order of the modules, then the service programs.
 ///
 /// `entry_module` picks the module whose entry procedure starts the program
-/// instead: one of the sources, by its path as given, or a module in `bind`.
+/// instead: one of the sources, by its path as given, or a module in `bind`,
+/// which may be a custom target's, or the custom target if it creates only one.
 pub fn define_program(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_bound(ctx, args, TargetKind::Program)
 }
@@ -802,7 +821,7 @@ fn define_bound(
         Value::Array(items) => items.iter().map(|item| (item, arg.span)).collect(),
         value => vec![(value, arg.span)],
     });
-    let mut modules: Vec<Rc<Target>> = Vec::new();
+    let mut modules: Vec<ObjectRef> = Vec::new();
     // The path each source was given as, by its module's position.
     let mut paths = Vec::new();
     for (source, span) in sources {
@@ -817,13 +836,13 @@ fn define_bound(
             files: files.clone(),
             after: after.clone(),
         };
-        modules.push(ctx.build.define(Target {
+        modules.push(ObjectRef::Target(ctx.build.define(Target {
             name: module_name(path, span)?,
             lib: lib.clone(),
             definition: Definition::Module(module),
             scope: ctx.scope,
             span,
-        })?);
+        })?));
     }
     let mut service_programs = Vec::new();
     if let Some(bind) = args.keyword("bind") {
@@ -1407,66 +1426,145 @@ fn nonempty_path(value: &Value, span: Span) -> Result<Rc<str>, RuntimeError> {
     }
 }
 
-/// Adds the targets in `bind` to `modules` or `service_programs`, by kind,
-/// rejecting any given twice.
+/// Adds what `bind` names to `modules` or `service_programs`, by type, each
+/// once: module and service program targets, and the modules and service
+/// programs of custom targets, all of a target's, in the order of its
+/// outputs, when it is given itself.
 fn bound(
     bind: &Spanned<Value>,
-    modules: &mut Vec<Rc<Target>>,
-    service_programs: &mut Vec<Rc<Target>>,
+    modules: &mut Vec<ObjectRef>,
+    service_programs: &mut Vec<ObjectRef>,
 ) -> Result<(), RuntimeError> {
-    let Value::Array(items) = &bind.node else {
-        unreachable!(
-            "the signature should guarantee an array, found {}",
-            bind.node.ty()
-        );
-    };
-    for item in items.iter() {
-        let Value::Target(target) = item else {
-            unreachable!("the signature allows only targets, found {}", item.ty());
+    let invalid = |message| invalid(bind.span, message);
+    let mut add = |object: ObjectRef, ty: ObjectType| {
+        let objects = if ty == ObjectType::MODULE {
+            &mut *modules
+        } else {
+            &mut *service_programs
         };
-        let targets = match target.kind() {
-            TargetKind::Module => &mut *modules,
-            _ => &mut *service_programs,
-        };
-        if targets.iter().any(|t| Rc::ptr_eq(t, target)) {
-            return Err(invalid(
-                bind.span,
-                format!("{target} is bound more than once"),
-            ));
+        if objects.iter().any(|o| o.same(&object)) {
+            return Err(invalid(format!(
+                "{} is bound more than once",
+                described(&object)
+            )));
         }
-        targets.push(target.clone());
+        objects.push(object);
+        Ok(())
+    };
+    let bindable = |ty| ty == ObjectType::MODULE || ty == ObjectType::SERVICE_PROGRAM;
+    for item in array(&bind.node) {
+        match item {
+            Value::Target(target) if target.kind() == TargetKind::CustomTarget => {
+                let mut any = false;
+                for (index, output) in target.outputs().iter().enumerate() {
+                    if bindable(output.ty) {
+                        add(ObjectRef::Output(target.clone(), index), output.ty)?;
+                        any = true;
+                    }
+                }
+                if !any {
+                    return Err(invalid(format!(
+                        "{target} creates no module or service program: its outputs need \
+                         one, such as object({:?}, \"module\")",
+                        target.name.to_ascii_lowercase()
+                    )));
+                }
+            }
+            Value::Target(target) => {
+                let ty = target
+                    .object_type()
+                    .expect("the signature allows only objects");
+                add(ObjectRef::Target(target.clone()), ty)?;
+            }
+            Value::Output(target, index) => {
+                let output = ObjectRef::Output(target.clone(), *index);
+                let ty = target.outputs()[*index].ty;
+                if !bindable(ty) {
+                    return Err(invalid(format!(
+                        "{output} is a {ty}, not a module or service program"
+                    )));
+                }
+                add(output, ty)?;
+            }
+            other => unreachable!("the signature allows nothing to bind of {}", other.ty()),
+        }
     }
     Ok(())
 }
 
+/// `object` as messages name it: a target by its kind and name, as in
+/// `service_program L/S`, and one of a custom target's objects as a value,
+/// as in `<custom_target L/T>[0]`.
+fn described(object: &ObjectRef) -> String {
+    match object {
+        ObjectRef::Target(target) => target.to_string(),
+        ObjectRef::Output(..) => object.to_string(),
+    }
+}
+
 /// The module `entry_module` names: the one compiled from a source, given as
-/// one of `paths` (see [`same_path`]), or a module target, which must be one
-/// of `modules`.
+/// one of `paths` (see [`same_path`]), by its position in `modules`, or a
+/// module target or custom target's module, which must be one of `modules`.
+/// A custom target given itself names its one module.
 fn entry_module(
     arg: &Spanned<Value>,
     paths: &[&Rc<str>],
-    modules: &[Rc<Target>],
-) -> Result<Rc<Target>, RuntimeError> {
-    match &arg.node {
-        Value::Str(path) => match paths.iter().position(|p| same_path(p, path)) {
-            Some(i) => Ok(modules[i].clone()),
-            None => Err(invalid(
-                arg.span,
-                format!("`{path}` is not one of the program's sources"),
-            )),
-        },
-        Value::Target(module) if modules.iter().any(|m| Rc::ptr_eq(m, module)) => {
-            Ok(module.clone())
+    modules: &[ObjectRef],
+) -> Result<ObjectRef, RuntimeError> {
+    let invalid = |message| invalid(arg.span, message);
+    let module = match &arg.node {
+        Value::Str(path) => {
+            return match paths.iter().position(|p| same_path(p, path)) {
+                Some(i) => Ok(modules[i].clone()),
+                None => Err(invalid(format!(
+                    "`{path}` is not one of the program's sources"
+                ))),
+            };
         }
-        Value::Target(module) => Err(invalid(
-            arg.span,
-            format!("{module} is not bound to the program: add it to `bind`"),
-        )),
+        Value::Target(target) if target.kind() == TargetKind::CustomTarget => {
+            let mut found = target
+                .outputs()
+                .iter()
+                .enumerate()
+                .filter(|(_, output)| output.ty == ObjectType::MODULE);
+            match (found.next(), found.next()) {
+                (Some((index, _)), None) => ObjectRef::Output(target.clone(), index),
+                (None, _) => {
+                    return Err(invalid(format!("{target} creates no module")));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(invalid(format!(
+                        "{target} creates more than one module: name one, as in `[{}]`",
+                        target
+                            .outputs()
+                            .iter()
+                            .position(|o| o.ty == ObjectType::MODULE)
+                            .expect("it creates a module")
+                    )));
+                }
+            }
+        }
+        Value::Target(target) => ObjectRef::Target(target.clone()),
+        Value::Output(target, index) => {
+            let output = ObjectRef::Output(target.clone(), *index);
+            let ty = target.outputs()[*index].ty;
+            if ty != ObjectType::MODULE {
+                return Err(invalid(format!("{output} is a {ty}, not a module")));
+            }
+            output
+        }
         other => unreachable!(
-            "the signature allows a string or module target, found {}",
+            "the signature allows a string, module or output, found {}",
             other.ty()
         ),
+    };
+    if !modules.iter().any(|m| m.same(&module)) {
+        return Err(invalid(format!(
+            "{} is not bound to the program: add it to `bind`",
+            described(&module)
+        )));
     }
+    Ok(module)
 }
 
 /// Whether two paths given in the same build file name the same file, the
@@ -1716,20 +1814,24 @@ mod tests {
         );
         let program = program(&build.targets()[3]);
         assert_eq!(params(&program.options), ["ACTGRP(*caller)"]);
-        let modules: Vec<_> = program.modules.iter().map(|m| m.name.to_string()).collect();
+        let modules: Vec<_> = program
+            .modules
+            .iter()
+            .map(|m| m.target().name.to_string())
+            .collect();
         assert_eq!(modules, ["MAIN", "UTIL", "SHARED"]);
         // Implicit modules get the program's options for their language;
         // explicit ones keep their own.
         assert_eq!(
-            params(&module(&program.modules[0]).options),
+            params(&module(program.modules[0].target()).options),
             ["DBGVIEW(*source)"]
         );
         assert_eq!(
-            params(&module(&program.modules[1]).options),
+            params(&module(program.modules[1].target()).options),
             ["COMMIT(*none)"]
         );
-        assert!(module(&program.modules[2]).options.is_empty());
-        assert!(Rc::ptr_eq(&program.modules[2], &build.targets()[0]));
+        assert!(module(program.modules[2].target()).options.is_empty());
+        assert!(Rc::ptr_eq(program.modules[2].target(), &build.targets()[0]));
     }
 
     #[test]
@@ -1741,8 +1843,11 @@ mod tests {
                program("p", bind = [a, s, b]);"#,
         );
         let program = program(build.targets().last().unwrap());
-        let names = |targets: &[Rc<Target>]| -> Vec<String> {
-            targets.iter().map(|t| t.name.to_string()).collect()
+        let names = |objects: &[ObjectRef]| -> Vec<String> {
+            objects
+                .iter()
+                .map(|o| o.target().name.to_string())
+                .collect()
         };
         assert_eq!(names(&program.modules), ["A", "B"]);
         assert_eq!(names(&program.service_programs), ["S"]);
@@ -1853,7 +1958,7 @@ mod tests {
         );
         assert_eq!(
             error(r#"b = bound_program("b", "b.rpgle"); program("p", "p.rpgle", bind = [b]);"#),
-            "`program` expects `bind[0]` to be module target or service_program target, \
+            "`program` expects `bind[0]` to be module, service_program, custom_target or output, \
              found bound_program target"
         );
         assert_eq!(
@@ -1974,6 +2079,61 @@ mod tests {
     }
 
     #[test]
+    fn bind_errors_for_custom_targets() {
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("t", "dtaara")]);
+                   program("p", "p.rpgle", bind = [t]);"#
+            ),
+            "custom_target T creates no module or service program: its outputs need one, \
+             such as object(\"t\", \"module\")"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("t", "pgm")]);
+                   program("p", "p.rpgle", bind = [t[0]]);"#
+            ),
+            "<custom_target T>[0] is a pgm, not a module or service program"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("m", "module")]);
+                   program("p", "p.rpgle", bind = [t, t[0]]);"#
+            ),
+            "<custom_target T>[0] is bound more than once"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("m", "module")]);
+                   program("p", "p.rpgle", entry_module = t[0]);"#
+            ),
+            "<custom_target T>[0] is not bound to the program: add it to `bind`"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("s", "srvpgm"), object("m", "module")]);
+                   program("p", "p.rpgle", bind = [t], entry_module = t[0]);"#
+            ),
+            "<custom_target T>[0] is a srvpgm, not a module"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("s", "srvpgm")]);
+                   program("p", "p.rpgle", bind = [t], entry_module = t);"#
+            ),
+            "custom_target T creates no module"
+        );
+        assert_eq!(
+            error(
+                r#"t = custom_target("t", "x", outputs = [object("s", "srvpgm"),
+                       object("a", "module"), object("b", "module")]);
+                   program("p", "p.rpgle", bind = [t], entry_module = t);"#
+            ),
+            "custom_target T creates more than one module: name one, as in `[1]`"
+        );
+    }
+
+    #[test]
     fn external_objects() {
         let (build, out) = run(r#"m = external_module("util", library = "vendor");
                s = external_service_program("qc2io", library = "qsys");
@@ -1985,9 +2145,9 @@ mod tests {
             "<external module VENDOR/UTIL> <external service_program QSYS/QC2IO>\n"
         );
         let program = program(build.targets().last().unwrap());
-        assert!(program.modules[1].is_external());
-        assert_eq!(program.modules[1].kind(), TargetKind::Module);
-        assert!(program.service_programs[0].is_external());
+        assert!(program.modules[1].target().is_external());
+        assert_eq!(program.modules[1].target().kind(), TargetKind::Module);
+        assert!(program.service_programs[0].target().is_external());
     }
 
     /// Each build file that uses an external object can define it; they all
@@ -2051,8 +2211,8 @@ mod tests {
                 r#"s = external_service_program("s", library = "l");
                    program("p", "p.rpgle", entry_module = s);"#
             ),
-            "`program` expects `entry_module` to be module target, found external \
-             service_program"
+            "`program` expects `entry_module` to be string, module, custom_target or output, \
+             found external service_program"
         );
     }
 

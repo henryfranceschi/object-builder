@@ -432,22 +432,24 @@ impl<'a> Lowering<'a> {
                 };
                 // A target can only use targets defined before it, which have
                 // been lowered already, unless they failed and were reported.
-                let mut inputs = Vec::new();
-                let mut objects = |targets: &[Rc<Target>]| {
-                    let mut objects = Vec::new();
-                    for target in targets {
-                        let &input = self.indices.get(&Rc::as_ptr(target))?;
-                        inputs.push(input);
-                        objects.push(self.object_of(input).qualified());
-                    }
-                    Some(objects)
+                let module_inputs = self.objects(&program.modules)?;
+                let srvpgm_inputs = self.objects(&program.service_programs)?;
+                let qualified = |inputs: &[Input]| -> Vec<ClValue> {
+                    inputs
+                        .iter()
+                        .map(|&i| self.object_of(i).qualified())
+                        .collect()
                 };
-                let modules = objects(&program.modules)?;
-                let srvpgms = objects(&program.service_programs)?;
+                let modules = qualified(&module_inputs);
+                let srvpgms = qualified(&srvpgm_inputs);
                 let entry_module = program.entry_module.as_ref().map(|entry| {
-                    let i = program.modules.iter().position(|m| Rc::ptr_eq(m, entry));
+                    let entry = self
+                        .input(entry)
+                        .expect("its target lowered, as the program's");
+                    let i = module_inputs.iter().position(|&m| m == entry);
                     modules[i.expect("the entry module is one of the program's")].clone()
                 });
+                let inputs: Vec<Input> = module_inputs.into_iter().chain(srvpgm_inputs).collect();
                 let mut params = vec![
                     param(name_param, object.qualified()),
                     param("MODULE", ClValue::List(modules)),
@@ -1003,6 +1005,33 @@ mod tests {
         assert_eq!(
             commands.last().unwrap(),
             "CRTPGM PGM(L/P) MODULE(L/Z L/M L/B L/Y L/A) BNDSRVPGM((L/S2) (L/S1))"
+        );
+    }
+
+    /// A custom target's modules and service programs are bound like the
+    /// build's own: all of them, in the order of its outputs, when it is
+    /// given itself, and its module can be the entry module.
+    #[test]
+    fn binding_custom_targets() {
+        let commands = commands(
+            r#"defaults(library = "l");
+               t = custom_target("t", "x", outputs = [object("s1", "srvpgm"),
+                   object("m1", "module"), object("d", "dtaara"), object("m2", "module")]);
+               u = custom_target("u", "x", outputs = [object("s2", "srvpgm", library = "v"),
+                   object("m3", "module")]);
+               program("p", "a.rpgle", bind = [u[1], t, u[0]], entry_module = t[3]);
+               program("q", "b.rpgle", bind = [u], entry_module = u);"#,
+        );
+        let programs: Vec<_> = commands
+            .iter()
+            .filter(|c| c.starts_with("CRTPGM"))
+            .collect();
+        assert_eq!(
+            programs,
+            [
+                "CRTPGM PGM(L/P) MODULE(L/A L/M3 L/M1 L/M2) BNDSRVPGM((L/S1) (V/S2)) ENTMOD(L/M2)",
+                "CRTPGM PGM(L/Q) MODULE(L/B L/M3) BNDSRVPGM((V/S2)) ENTMOD(L/M3)",
+            ]
         );
     }
 
