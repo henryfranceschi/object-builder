@@ -817,6 +817,23 @@ mod tests {
     }
 
     #[test]
+    fn defaults_come_before_subdir_targets() {
+        // The includer's defaults apply to the included file's targets.
+        let target = [("a/ob.build", r#"module("m", "m.c");"#)];
+        assert_eq!(
+            run_files(r#"subdir("a"); defaults(library = "l");"#, &target)
+                .unwrap_err()
+                .to_string(),
+            "`defaults` must be called before the targets it applies to"
+        );
+        // The included file's don't apply to the includer's, and a file with
+        // no targets has none to affect.
+        let own = [("a/ob.build", r#"defaults(library = "l");"#)];
+        run_files(r#"module("m", "m.c"); subdir("a");"#, &own).unwrap();
+        run_files(r#"subdir("a"); defaults(library = "x");"#, &own).unwrap();
+    }
+
+    #[test]
     fn subdir_errors() {
         let error = |root: &str, files: &[(&str, &str)]| run_files(root, files).unwrap_err();
         let a = [("a/ob.build", "")];

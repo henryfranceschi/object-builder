@@ -1141,10 +1141,9 @@ mod tests {
             ),
         ]);
         let parsed = parse(
-            r#"subdir("pw");
-               # Set after the subdir call, which doesn't matter.
-               defaults(library = "root", include_dirs = ["inc"],
+            r#"defaults(library = "root", include_dirs = ["inc"],
                         rpgle = {"tgtrls": "V7R4M0", "dbgview": "*source"});
+               subdir("pw");
                module("r", "r.rpgle");"#,
         );
         let mut interpreter = Interpreter::new(std::io::sink())

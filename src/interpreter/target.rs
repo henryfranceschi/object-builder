@@ -3,9 +3,9 @@
 //!
 //! Targets are checked when they are defined, so lowering can rely on their
 //! names and options being valid. Defaults are not applied here: each build
-//! file's are kept in its [`Scope`] and merged in by lowering, so it doesn't
-//! matter whether `defaults` is called before or after the targets it
-//! affects.
+//! file's are kept in its [`Scope`] and merged in by lowering. `defaults` can't
+//! be called once a target it affects is defined, so a target's defaults are
+//! settled from the start.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -1218,9 +1218,23 @@ pub fn stream_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeEr
 /// There is no default for `bind`: binding to a module or service program
 /// makes a dependency, which should be visible where the target is defined.
 ///
-/// Each default can only be set once in a file, so that where the call is
-/// doesn't matter.
+/// Each default can only be set once in a file, and only before the targets
+/// it applies to, those of included build files too. External objects don't
+/// count, as no default applies to them.
 pub fn defaults(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    let affected = ctx.build.targets().iter().find(|target| {
+        !target.is_external()
+            && ctx
+                .build
+                .scope_chain(target.scope)
+                .any(|(id, _)| id == ctx.scope)
+    });
+    if let Some(target) = affected {
+        return Err(RuntimeError::LateDefaults {
+            span: args.span,
+            target: target.span,
+        });
+    }
     let defaults = &mut ctx.build.scopes[ctx.scope.0].defaults;
     for (keyword, value) in &args.keywords {
         let first = match keyword.name.as_str() {
@@ -1854,10 +1868,36 @@ mod tests {
     }
 
     #[test]
+    fn defaults_come_before_targets() {
+        let late = "`defaults` must be called before the targets it applies to";
+        assert_eq!(
+            error(r#"module("a", "a.rpgle"); defaults(library = "l");"#),
+            late
+        );
+        // Whichever default it is, and whether or not the target uses it.
+        assert_eq!(
+            error(r#"module("a", "a.rpgle", library = "x"); defaults(program = {});"#),
+            late
+        );
+        assert_eq!(
+            error(r#"custom_action("a", "dltsplf"); defaults(library = "l");"#),
+            late
+        );
+        // No default applies to an external object, and defaults can be set
+        // by several calls.
+        build(
+            r#"external_service_program("s", library = "x");
+               defaults(library = "l");
+               defaults(rpgle = {});
+               module("a", "a.rpgle");"#,
+        );
+    }
+
+    #[test]
     fn defaults_are_kept_separately() {
         let build = build(
-            r#"program("main", "main.rpgle");
-               defaults(library = "pwlib", rpgle = {"tgtrls": "V7R4M0"}, program = {"actgrp": "*new"});"#,
+            r#"defaults(library = "pwlib", rpgle = {"tgtrls": "V7R4M0"}, program = {"actgrp": "*new"});
+               program("main", "main.rpgle");"#,
         );
         let defaults = &build.scope(ScopeId::ROOT).defaults;
         assert_eq!(defaults.lib.as_ref().map(|l| &*l.node), Some("PWLIB"));

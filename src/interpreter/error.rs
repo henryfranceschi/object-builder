@@ -101,6 +101,12 @@ pub enum RuntimeError {
         span: Span,
         first: Span,
     },
+    /// A call to `defaults` after a target they would apply to.
+    LateDefaults {
+        span: Span,
+        /// The first such target.
+        target: Span,
+    },
     /// An argument of the right type but an unacceptable value.
     InvalidArgument {
         message: String,
@@ -154,6 +160,7 @@ impl RuntimeError {
             | Self::InvalidAssignTarget { span }
             | Self::DuplicateTarget { span, .. }
             | Self::DuplicateDefault { span, .. }
+            | Self::LateDefaults { span, .. }
             | Self::InvalidArgument { span, .. }
             | Self::Io { span, .. } => *span,
         }
@@ -241,6 +248,9 @@ impl fmt::Display for RuntimeError {
             Self::DuplicateDefault { keyword, .. } => {
                 write!(f, "the default `{keyword}` is already set")
             }
+            Self::LateDefaults { .. } => {
+                f.write_str("`defaults` must be called before the targets it applies to")
+            }
             Self::DuplicateOption { name, .. } => write!(f, "option `{name}` is already declared"),
             Self::DuplicateSubdir { dir, .. } => write!(f, "`{dir}` is already included"),
             Self::SyntaxErrors { path, .. } => write!(f, "`{path}` has syntax errors"),
@@ -276,6 +286,9 @@ impl From<RuntimeError> for Diagnostic {
             }
             RuntimeError::DuplicateDefault { first, .. } => {
                 diagnostic.with_label(first, "first set here")
+            }
+            RuntimeError::LateDefaults { target, .. } => {
+                diagnostic.with_label(target, "already defined here")
             }
             RuntimeError::DuplicateOption { first, .. } => {
                 diagnostic.with_label(first, "first declared here")

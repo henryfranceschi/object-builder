@@ -7,8 +7,8 @@ println(b());
 # Directly invoking it
 println(a.type_name());
 
-# Build-wide defaults. Where this call goes doesn't matter, and a target's own
-# options override these parameter by parameter.
+# Build-wide defaults, which must be set before any target is defined. A
+# target's own options override these parameter by parameter.
 defaults(
     library = "pwlib",
     # Searched after a module's own include_dirs; relative paths are relative
