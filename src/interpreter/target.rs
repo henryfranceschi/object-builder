@@ -393,7 +393,8 @@ pub struct Scope {
 }
 
 /// What can only be defined once: an object, by its type, name and library,
-/// or a custom target or action, by its name and library.
+/// or a custom target or action, by its name and library. The library is
+/// `None` if there is no default one either.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TargetKey {
     Object(ObjectType, Rc<str>, Option<Rc<str>>),
@@ -431,11 +432,18 @@ impl Build {
     /// has neither. It can't change once the target is defined, as `defaults`
     /// can't be called after that.
     pub fn library(&self, target: &Target) -> Option<Rc<str>> {
-        target.lib.clone().or_else(|| {
-            self.scope_chain(target.scope)
-                .find_map(|(_, scope)| scope.defaults.lib.as_ref())
-                .map(|lib| lib.node.clone())
-        })
+        target
+            .lib
+            .clone()
+            .or_else(|| self.default_library(target.scope))
+    }
+
+    /// The library of targets in `scope` that don't give one, or `None` if
+    /// no default is set.
+    fn default_library(&self, scope: ScopeId) -> Option<Rc<str>> {
+        self.scope_chain(scope)
+            .find_map(|(_, scope)| scope.defaults.lib.as_ref())
+            .map(|lib| lib.node.clone())
     }
 
     /// The scopes, in the order they were added, with the root first.
@@ -461,21 +469,23 @@ impl Build {
     /// it, which gives the first definition back. It can't also be a target
     /// the build creates.
     ///
-    /// A target without a library can't be compared with one whose library
-    /// is the default library, so lowering has to check those again.
+    /// Default libraries are applied first. A target with neither a library
+    /// nor a default one is only compared with others like it, as lowering
+    /// rejects it anyway.
     fn define(&mut self, target: Target) -> Result<Rc<Target>, RuntimeError> {
+        let target_lib = self.library(&target);
         // Each key, with what it is in messages.
         let keys: Vec<(TargetKey, &str)> = match target.object_type() {
             Some(ty) => vec![(
-                TargetKey::Object(ty, target.name.clone(), target.lib.clone()),
+                TargetKey::Object(ty, target.name.clone(), target_lib.clone()),
                 target.kind().as_str(),
             )],
             None => std::iter::once((
-                TargetKey::Custom(target.name.clone(), target.lib.clone()),
+                TargetKey::Custom(target.name.clone(), target_lib.clone()),
                 target.kind().as_str(),
             ))
             .chain(target.outputs().iter().map(|output| {
-                let lib = output.lib.clone().or_else(|| target.lib.clone());
+                let lib = output.lib.clone().or_else(|| target_lib.clone());
                 (
                     TargetKey::Object(output.ty, output.name.clone(), lib),
                     output.ty.word(),
@@ -1132,14 +1142,15 @@ fn define_custom(
 
     let mut outputs: Vec<ObjectDecl> = Vec::new();
     if let Some(arg) = args.keyword("outputs") {
+        let default = lib.clone().or_else(|| ctx.build.default_library(ctx.scope));
+        let output_lib = |object: &ObjectDecl| object.lib.clone().or_else(|| default.clone());
         for item in array(&arg.node) {
             let Value::Object(object) = item else {
                 unreachable!("the signature allows only objects, found {}", item.ty());
             };
-            if outputs
-                .iter()
-                .any(|o| o.name == object.name && o.ty == object.ty && o.lib == object.lib)
-            {
+            if outputs.iter().any(|o| {
+                o.name == object.name && o.ty == object.ty && output_lib(o) == output_lib(object)
+            }) {
                 return Err(invalid(
                     arg.span,
                     format!("{object} is given more than once"),
@@ -2248,6 +2259,52 @@ mod tests {
             ),
             "external service_program L/S is bound more than once"
         );
+    }
+
+    #[test]
+    fn duplicates_with_default_library() {
+        assert_eq!(
+            error(
+                r#"defaults(library = "x"); module("a", "a.rpgle");
+                   module("a", "a.c", library = "X");"#
+            ),
+            "module `X/A` is already defined"
+        );
+        assert_eq!(
+            error(
+                r#"defaults(library = "l"); service_program("s", "s.rpgle");
+                   external_service_program("s", library = "l");"#
+            ),
+            "service_program `L/S` is already defined"
+        );
+        assert_eq!(
+            error(
+                r#"defaults(library = "l"); display_file("f", "f.dspf");
+                   custom_target("t", "x", outputs = [object("f", "file", library = "l")]);"#
+            ),
+            "file `L/F` is already defined"
+        );
+        assert_eq!(
+            error(
+                r#"defaults(library = "l");
+                   custom_target("t", "x", outputs = [object("f", "file")]);
+                   custom_action("t", "x", library = "l");"#
+            ),
+            "custom_action `L/T` is already defined"
+        );
+        // Within one custom target, with the default library or its own.
+        for (defaults, own) in [
+            (r#"defaults(library = "l");"#, ""),
+            ("", r#"library = "l","#),
+        ] {
+            assert_eq!(
+                error(&format!(
+                    r#"{defaults} custom_target("t", "x", {own}
+                        outputs = [object("f", "file"), object("f", "file", library = "l")]);"#
+                )),
+                r#"object("F", "file", library = "L") is given more than once"#
+            );
+        }
     }
 
     #[test]

@@ -854,6 +854,28 @@ mod tests {
     }
 
     #[test]
+    fn same_object_name_in_different_default_libraries() {
+        let m = r#"module("m", "m.c");"#;
+        let (a, b) = (
+            format!(r#"defaults(library = "a"); {m}"#),
+            format!(r#"defaults(library = "b"); {m}"#),
+        );
+        let files = [("a/ob.build", a.as_str()), ("b/ob.build", b.as_str())];
+        run_files(r#"subdir("a"); subdir("b");"#, &files).unwrap();
+
+        let files = [("a/ob.build", a.as_str()), ("b/ob.build", m)];
+        assert_eq!(
+            run_files(
+                r#"defaults(library = "a"); subdir("a"); subdir("b");"#,
+                &files
+            )
+            .unwrap_err()
+            .to_string(),
+            "module `A/M` is already defined"
+        );
+    }
+
+    #[test]
     fn target_field_errors() {
         assert_eq!(
             error(r#"module("a", "a.c").library;"#),

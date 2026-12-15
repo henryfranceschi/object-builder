@@ -228,7 +228,6 @@ pub fn lower(build: &Build, source_dir: &Path) -> Result<Graph, Vec<Diagnostic>>
         externals: Vec::new(),
         scopes: Vec::new(),
         indices: HashMap::new(),
-        defined: HashMap::new(),
         errors: Vec::new(),
     };
     for target in build.targets() {
@@ -259,14 +258,6 @@ pub fn lower(build: &Build, source_dir: &Path) -> Result<Graph, Vec<Diagnostic>>
     })
 }
 
-/// What can only be defined once.
-#[derive(Debug, PartialEq, Eq, Hash)]
-enum Defined {
-    Object(Object),
-    /// A custom target or action, by its library and name.
-    Custom(Rc<str>, Rc<str>),
-}
-
 struct Lowering<'a> {
     build: &'a Build,
     source_dir: &'a Path,
@@ -277,9 +268,6 @@ struct Lowering<'a> {
     /// The step or external object of each target lowered so far, by
     /// address.
     indices: HashMap<*const Target, Input>,
-    /// The definition of each object, and each custom target and action, to
-    /// reject duplicates that only show once the default library is applied.
-    defined: HashMap<Defined, Span>,
     errors: Vec<Diagnostic>,
 }
 
@@ -304,38 +292,6 @@ impl<'a> Lowering<'a> {
                 })
                 .collect(),
         };
-        // Each key, with its name and what it is in messages.
-        let mut keys: Vec<(Defined, String, &str)> = Vec::new();
-        if target.object_type().is_none() {
-            keys.push((
-                Defined::Custom(lib.clone(), target.name.clone()),
-                format!("{lib}/{}", target.name),
-                target.kind().as_str(),
-            ));
-        }
-        for object in &objects {
-            let what = match target.object_type() {
-                Some(_) => target.kind().as_str(),
-                None => object.ty.word(),
-            };
-            keys.push((Defined::Object(object.clone()), object.to_string(), what));
-        }
-        for (key, name, what) in &keys {
-            if let Some(&first) = self.defined.get(key) {
-                self.errors.push(
-                    Diagnostic::error(
-                        target.span,
-                        format!("{what} `{name}` is already defined (with the default library)"),
-                    )
-                    .with_label(first, "first defined here"),
-                );
-                return;
-            }
-        }
-        for (key, _, _) in keys {
-            self.defined.insert(key, target.span);
-        }
-
         let step = match &target.definition {
             Definition::CustomTarget(custom) | Definition::CustomAction(custom) => {
                 let output = match target.kind() {
@@ -1189,11 +1145,6 @@ mod tests {
                  with `defaults(library = ...)`",
             ]
         );
-        assert_eq!(
-            lower_src(r#"defaults(library = "x"); module("a", "a.rpgle"); module("a", "a.c", library = "X");"#)
-                .unwrap_err(),
-            ["module `X/A` is already defined (with the default library)"]
-        );
     }
 
     #[test]
@@ -1225,19 +1176,6 @@ mod tests {
                 Input::External(1),
                 Input::Step(1)
             ]
-        );
-    }
-
-    #[test]
-    fn external_object_in_default_library() {
-        assert_eq!(
-            lower_src(
-                r#"defaults(library = "l");
-                   service_program("s", "s.rpgle");
-                   external_service_program("s", library = "l");"#
-            )
-            .unwrap_err(),
-            ["service_program `L/S` is already defined (with the default library)"]
         );
     }
 
@@ -1398,25 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_target_duplicates() {
-        assert_eq!(
-            lower_src(
-                r#"defaults(library = "l");
-                   display_file("f", "f.dspf");
-                   custom_target("t", "runsqlstm", outputs = [object("f", "file", library = "l")]);"#
-            )
-            .unwrap_err(),
-            ["file `L/F` is already defined (with the default library)"]
-        );
-        assert_eq!(
-            lower_src(
-                r#"defaults(library = "l");
-                   custom_target("t", "runsqlstm", outputs = [object("f", "file")]);
-                   custom_action("t", "x", library = "l");"#
-            )
-            .unwrap_err(),
-            ["custom_action `L/T` is already defined (with the default library)"]
-        );
+    fn custom_target_names() {
         // A custom target's or action's name only identifies it, so it can be
         // an object's.
         assert!(
