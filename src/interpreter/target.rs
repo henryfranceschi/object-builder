@@ -16,7 +16,7 @@ use super::builtins::{Args, Context};
 use super::error::RuntimeError;
 use super::schema::{Field, NUM, QUOTED, STR, Schema};
 use super::value::{Type, Value};
-use crate::ast::Spanned;
+use crate::ast::{Ident, Spanned};
 use crate::cl::{self, ClValue, Command, Language, ObjectType, Options};
 use crate::source::Span;
 
@@ -311,6 +311,16 @@ impl Target {
         }
     }
 
+    /// The message for a target with neither a library nor a default one.
+    pub fn no_library(&self) -> String {
+        format!(
+            "{} `{}` has no library: give it one with `library = ...`, or set a default with \
+             `defaults(library = ...)`",
+            self.kind(),
+            self.name
+        )
+    }
+
     /// Whether the build uses the object without creating it.
     pub const fn is_external(&self) -> bool {
         matches!(self.definition, Definition::External(_))
@@ -415,6 +425,17 @@ impl Build {
     /// `id` and the scopes it is nested in, innermost first.
     pub fn scope_chain(&self, id: ScopeId) -> impl Iterator<Item = (ScopeId, &Scope)> {
         std::iter::successors(Some(id), |&id| self.scope(id).parent).map(|id| (id, self.scope(id)))
+    }
+
+    /// The library of `target`: its own or the default one, or `None` if it
+    /// has neither. It can't change once the target is defined, as `defaults`
+    /// can't be called after that.
+    pub fn library(&self, target: &Target) -> Option<Rc<str>> {
+        target.lib.clone().or_else(|| {
+            self.scope_chain(target.scope)
+                .find_map(|(_, scope)| scope.defaults.lib.as_ref())
+                .map(|lib| lib.node.clone())
+        })
     }
 
     /// The scopes, in the order they were added, with the root first.
@@ -1285,6 +1306,26 @@ pub fn defaults(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError
         }
     }
     Ok(Value::Nil)
+}
+
+/// The field of `value` called `field`, or `None` if it has none: `name` and
+/// `library` of a target or of one of a custom target's objects, as the
+/// build uses them, so uppercased and with the default library applied.
+pub fn field(build: &Build, value: &Value, field: &Ident) -> Result<Option<Value>, RuntimeError> {
+    let (target, output) = match value {
+        Value::Target(target) => (target, None),
+        Value::Output(target, index) => (target, Some(&target.outputs()[*index])),
+        _ => return Ok(None),
+    };
+    let found = match field.name.as_str() {
+        "name" => output.map_or(&target.name, |output| &output.name).clone(),
+        "library" => output
+            .and_then(|output| output.lib.clone())
+            .or_else(|| build.library(target))
+            .ok_or_else(|| invalid(field.span, target.no_library()))?,
+        _ => return Ok(None),
+    };
+    Ok(Some(Value::Str(found)))
 }
 
 fn invalid(span: Span, message: String) -> RuntimeError {

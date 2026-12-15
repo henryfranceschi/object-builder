@@ -717,22 +717,10 @@ impl<'a> Lowering<'a> {
     /// The library of `target`: its own or the default one, or `None` if it
     /// has neither, which is reported.
     fn library(&mut self, target: &Target) -> Option<Rc<str>> {
-        let lib = target.lib.clone().or_else(|| {
-            self.build
-                .scope_chain(target.scope)
-                .find_map(|(_, scope)| scope.defaults.lib.as_ref())
-                .map(|lib| lib.node.clone())
-        });
+        let lib = self.build.library(target);
         if lib.is_none() {
-            self.errors.push(Diagnostic::error(
-                target.span,
-                format!(
-                    "{} `{}` has no library: give it one with `library = ...`, or set a \
-                     default with `defaults(library = ...)`",
-                    target.kind(),
-                    target.name
-                ),
-            ));
+            self.errors
+                .push(Diagnostic::error(target.span, target.no_library()));
         }
         lib
     }

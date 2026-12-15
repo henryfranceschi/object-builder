@@ -314,6 +314,9 @@ impl<W: Write> Interpreter<W> {
             }
             ExprKind::Property { target, name } => {
                 let receiver = self.eval(target)?;
+                if let Some(value) = target::field(&self.build, &receiver, name)? {
+                    return Ok(value);
+                }
                 let Some(builtin) = builtins::method(receiver.ty(), &name.name) else {
                     return Err(RuntimeError::UndefinedProperty {
                         ty: receiver.ty(),
@@ -814,6 +817,57 @@ mod tests {
             ],
         );
         assert_eq!(out.unwrap(), "from a/b\n");
+    }
+
+    #[test]
+    fn target_fields() {
+        // As the build uses them: uppercased, with the default library.
+        let out = run(r#"defaults(library = "l");
+               a = module("a", "a.c");
+               b = program("b", bind = [a], library = "x");
+               println(a.name, a.library, b.name, b.library, a.type_name());
+               e = external_service_program("qc2io", library = "qsys");
+               println(e.name, e.library);
+               t = custom_target("t", "runsqlstm",
+                                 outputs = [object("f", "file"), object("g", "file", library = "y")]);
+               println(t.name, t.library, t[0].name, t[0].library, t[1].name, t[1].library);
+               c = custom_action("c", "dltsplf");
+               println(c.name, c.library);"#)
+        .unwrap();
+        assert_eq!(out, "A L B X target\nQC2IO QSYS\nT L F L G Y\nC L\n");
+
+        // An included file's default library comes before its includer's.
+        let files = [
+            ("a/ob.build", r#"m = module("m", "m.c");"#),
+            (
+                "b/ob.build",
+                r#"defaults(library = "b"); m = module("n", "n.c");"#,
+            ),
+        ];
+        let out = run_files(
+            r#"defaults(library = "l");
+               println(subdir("a")["m"].library, subdir("b")["m"].library);"#,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(out, "L B\n");
+    }
+
+    #[test]
+    fn target_field_errors() {
+        assert_eq!(
+            error(r#"module("a", "a.c").library;"#),
+            "module `A` has no library: give it one with `library = ...`, or set a default with \
+             `defaults(library = ...)`"
+        );
+        assert_eq!(
+            error(r#"module("a", "a.c").source;"#),
+            "target has no property `source`"
+        );
+        assert_eq!(
+            error(r#"a = module("a", "a.c"); a.name = "b";"#),
+            "can only assign to a variable or an element of one"
+        );
     }
 
     #[test]

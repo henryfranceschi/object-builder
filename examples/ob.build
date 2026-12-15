@@ -47,6 +47,10 @@ for name in names {
 }
 println(pw_srv, pgms);
 
+# A target's name and library can be read back, in uppercase and with the
+# default library applied.
+println(pw_srv.library + "/" + pw_srv.name);
+
 x = 1;
 
 # Array assignment.
