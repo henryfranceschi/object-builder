@@ -282,6 +282,13 @@ impl Args {
         }
     }
 
+    pub fn str(&self, i: usize) -> &Rc<str> {
+        match &self.positional[i].node {
+            Value::Str(s) => s,
+            other => unchecked(Type::Str, other),
+        }
+    }
+
     pub fn receiver(&self) -> &Value {
         self.receiver
             .as_ref()
@@ -382,9 +389,20 @@ static STRING_METHODS: &[Builtin] = &[
     Builtin::new("len", string_len),
     Builtin::new("substring", string_substring)
         .params(&[Field::required("start", NUM), Field::optional("count", NUM)]),
+    Builtin::new("uppercase", string_uppercase),
+    Builtin::new("lowercase", string_lowercase),
+    Builtin::new("starts_with", string_starts_with).params(&[Field::required("prefix", STR)]),
+    Builtin::new("ends_with", string_ends_with).params(&[Field::required("suffix", STR)]),
+    Builtin::new("contains", string_contains).params(&[Field::required("text", STR)]),
+    Builtin::new("replace", string_replace)
+        .params(&[Field::required("from", STR), Field::required("to", STR)]),
+    Builtin::new("split", string_split).params(&[Field::required("separator", STR)]),
 ];
 
-static ARRAY_METHODS: &[Builtin] = &[Builtin::new("len", array_len)];
+static ARRAY_METHODS: &[Builtin] = &[
+    Builtin::new("len", array_len),
+    Builtin::new("join", array_join).params(&[Field::required("separator", STR)]),
+];
 
 static DICT_METHODS: &[Builtin] = &[
     Builtin::new("len", dict_len),
@@ -422,10 +440,7 @@ fn println(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
 
 /// `quoted(s)`: `s` as a CL character string, for options such as TEXT.
 fn quoted(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
-    match &args.positional[0].node {
-        Value::Str(s) => Ok(Value::Quoted(s.clone())),
-        other => unchecked(Type::Str, other),
-    }
+    Ok(Value::Quoted(args.str(0).clone()))
 }
 
 fn type_name(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
@@ -459,6 +474,76 @@ fn string_substring(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeErr
         .take(count.unwrap_or(usize::MAX))
         .collect();
     Ok(Value::str(substring))
+}
+
+fn string_uppercase(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    Ok(Value::str(args.receiver_str().to_uppercase()))
+}
+
+fn string_lowercase(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    Ok(Value::str(args.receiver_str().to_lowercase()))
+}
+
+fn string_starts_with(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    Ok(Value::Bool(args.receiver_str().starts_with(&**args.str(0))))
+}
+
+fn string_ends_with(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    Ok(Value::Bool(args.receiver_str().ends_with(&**args.str(0))))
+}
+
+fn string_contains(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    Ok(Value::Bool(args.receiver_str().contains(&**args.str(0))))
+}
+
+/// `s.replace(from, to)`: `s` with every `from` replaced by `to`.
+fn string_replace(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    let from = non_empty(&args, 0, "the text to replace")?;
+    Ok(Value::str(args.receiver_str().replace(from, args.str(1))))
+}
+
+/// `s.split(separator)`: the parts of `s` between separators, which may be
+/// empty. Without any separator in it, `s` is the only part.
+fn string_split(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    let separator = non_empty(&args, 0, "the separator")?;
+    Ok(Value::array(
+        args.receiver_str()
+            .split(separator)
+            .map(Value::str)
+            .collect(),
+    ))
+}
+
+/// The string argument `i`, called `what` in the error if it is empty.
+fn non_empty<'a>(args: &'a Args, i: usize, what: &str) -> Result<&'a str, RuntimeError> {
+    let s = args.str(i);
+    if s.is_empty() {
+        return Err(RuntimeError::InvalidArgument {
+            message: format!("{what} can't be empty"),
+            span: args.positional[i].span,
+        });
+    }
+    Ok(s)
+}
+
+/// `xs.join(separator)`: the strings of `xs` with `separator` between them.
+fn array_join(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
+    let strings: Vec<&str> = args
+        .receiver_array()
+        .iter()
+        .enumerate()
+        .map(|(i, item)| match item {
+            Value::Str(s) => Ok(&**s),
+            other => Err(RuntimeError::InvalidArgument {
+                message: format!(
+                    "`join` expects an array of strings, found {} at index {i}",
+                    other.ty()
+                ),
+                span: args.span,
+            }),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Value::str(strings.join(args.str(0))))
 }
 
 fn array_len(_: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {

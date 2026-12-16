@@ -709,6 +709,33 @@ mod tests {
     }
 
     #[test]
+    fn string_helpers() {
+        assert_eq!(eval(r#""Pw_Srv".uppercase()"#), "PW_SRV");
+        assert_eq!(eval(r#""PW_SRV".lowercase()"#), "pw_srv");
+        assert_eq!(eval(r#""pw_srv".starts_with("pw_")"#), "true");
+        assert_eq!(eval(r#""pw_srv".starts_with("PW_")"#), "false");
+        assert_eq!(eval(r#""pw_srv".ends_with("_srv")"#), "true");
+        assert_eq!(eval(r#""pw_srv".ends_with("pw")"#), "false");
+        assert_eq!(eval(r#""pw_srv".contains("w_s")"#), "true");
+        assert_eq!(eval(r#""pw_srv".contains("x")"#), "false");
+        assert_eq!(eval(r#""a.b.c".replace(".", "")"#), "abc");
+        assert_eq!(eval(r#""a,b,,c".split(",")"#), r#"["a", "b", "", "c"]"#);
+        assert_eq!(eval(r#""a".split(", ")"#), r#"["a"]"#);
+        assert_eq!(eval(r#"["a", "b", "c"].join("/")"#), "a/b/c");
+        assert_eq!(eval(r#"[].join("/") == """#), "true");
+
+        assert_eq!(error(r#""a".split("");"#), "the separator can't be empty");
+        assert_eq!(
+            error(r#""a".replace("", "b");"#),
+            "the text to replace can't be empty"
+        );
+        assert_eq!(
+            error(r#"["a", 1].join(",");"#),
+            "`join` expects an array of strings, found number at index 1"
+        );
+    }
+
+    #[test]
     fn assignment_rebinds() {
         let src = r#"
             y = [1, [2, 3]];
