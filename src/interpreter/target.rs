@@ -79,6 +79,10 @@ pub struct Target {
     /// a custom target or action runs with it as the current library.
     pub lib: Option<Rc<str>>,
     pub definition: Definition,
+    /// Environment variables for the commands that create it, without the
+    /// defaults, which lowering merges in. Always empty for an external
+    /// object.
+    pub environment: Environment,
     /// The scope of the build file that defined it, whose directory its
     /// paths are relative to and whose defaults apply to it.
     pub scope: ScopeId,
@@ -86,6 +90,9 @@ pub struct Target {
     /// given to a program, that source.
     pub span: Span,
 }
+
+/// Environment variables by name, which is case-sensitive.
+pub type Environment = BTreeMap<Rc<str>, Rc<str>>;
 
 #[derive(Debug)]
 pub enum Definition {
@@ -410,6 +417,9 @@ pub struct Defaults {
     pub include_dirs: Option<Spanned<Vec<Rc<str>>>>,
     /// Options for each command, keyed by the command's name.
     pub options: BTreeMap<&'static str, Spanned<Options>>,
+    /// Environment variables for every target's commands, which a target's
+    /// own override variable by variable.
+    pub environment: Option<Spanned<Environment>>,
 }
 
 impl Build {
@@ -538,6 +548,8 @@ pub const SOURCES: Schema = Schema::Union(&[STR, Schema::Array(&STR)]);
 
 const LIBRARY: Field = Field::optional("library", STR);
 const INCLUDE_DIRS: Field = Field::optional("include_dirs", Schema::Array(&STR));
+/// Environment variables by name, each a string written as is.
+const ENVIRONMENT: Field = Field::optional("environment", Schema::Map(&STR));
 /// Custom targets and their objects must be files, which [`files`] checks.
 const FILES: Field = Field::optional(
     "files",
@@ -591,16 +603,18 @@ pub const MODULE_KEYWORDS: &[Field] = &[
     INCLUDE_DIRS,
     FILES,
     AFTER,
+    ENVIRONMENT,
     Field::optional("options", OPTIONS),
 ];
 
 pub const BOUND_PROGRAM_KEYWORDS: &[Field] = MODULE_KEYWORDS;
 
-pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<7, 13>([
+pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<8, 14>([
     LIBRARY,
     INCLUDE_DIRS,
     FILES,
     AFTER,
+    ENVIRONMENT,
     BIND,
     Field::optional("options", OPTIONS),
     Field::optional(
@@ -617,11 +631,12 @@ pub const PROGRAM_KEYWORDS: &[Field] = &with_language_options::<7, 13>([
     ),
 ]);
 
-pub const SERVICE_PROGRAM_KEYWORDS: &[Field] = &with_language_options::<7, 13>([
+pub const SERVICE_PROGRAM_KEYWORDS: &[Field] = &with_language_options::<8, 14>([
     LIBRARY,
     INCLUDE_DIRS,
     FILES,
     AFTER,
+    ENVIRONMENT,
     BIND,
     Field::optional("options", OPTIONS),
     Field::optional("binder_source", STR),
@@ -643,11 +658,17 @@ pub const COMMAND_KEYWORDS: &[Field] = &[
     Field::required("program", PROGRAM),
     Field::optional("validity_checker", PROGRAM),
     Field::optional("prompt_override", PROGRAM),
+    ENVIRONMENT,
     Field::optional("options", OPTIONS),
 ];
 
-pub const DISPLAY_FILE_KEYWORDS: &[Field] =
-    &[LIBRARY, FILES, AFTER, Field::optional("options", OPTIONS)];
+pub const DISPLAY_FILE_KEYWORDS: &[Field] = &[
+    LIBRARY,
+    FILES,
+    AFTER,
+    ENVIRONMENT,
+    Field::optional("options", OPTIONS),
+];
 
 const ARGUMENT_SCALAR: Schema = Schema::Union(&[
     STR,
@@ -684,6 +705,7 @@ pub const CUSTOM_TARGET_KEYWORDS: &[Field] = &[
     Field::optional("parameters", PARAMETERS),
     Field::required("outputs", Schema::Array(&Schema::Type(Type::Object))),
     AFTER,
+    ENVIRONMENT,
 ];
 
 pub const CUSTOM_ACTION_KEYWORDS: &[Field] = &[
@@ -691,13 +713,15 @@ pub const CUSTOM_ACTION_KEYWORDS: &[Field] = &[
     CUSTOM_INPUTS,
     Field::optional("parameters", PARAMETERS),
     AFTER,
+    ENVIRONMENT,
 ];
 
 pub const OBJECT_KEYWORDS: &[Field] = &[LIBRARY];
 
-pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<6, 12>([
+pub const DEFAULTS_KEYWORDS: &[Field] = &with_language_options::<7, 13>([
     LIBRARY,
     INCLUDE_DIRS,
+    ENVIRONMENT,
     Field::optional("program", OPTIONS),
     Field::optional("service_program", OPTIONS),
     Field::optional("command", OPTIONS),
@@ -721,7 +745,7 @@ const fn with_language_options<const N: usize, const M: usize>(fields: [Field; N
     all
 }
 
-/// `module(name, source, library =, include_dirs =, files =, after =, options =)`: a module
+/// `module(name, source, library =, include_dirs =, files =, after =, environment =, options =)`: a module
 /// compiled from a source file, in the language its extension names.
 ///
 /// `files` lists the files the source uses, such as display files. The
@@ -732,11 +756,17 @@ const fn with_language_options<const N: usize, const M: usize>(fields: [Field; N
 /// that sets up what the source uses. Running them again doesn't compile
 /// again: for a file the source uses, create it with a custom target and
 /// name it in `files`.
+///
+/// `environment` sets environment variables for the compile, by name, such
+/// as `{"QIBM_RPG_PPSRCFILE_LENGTH": "240"}`, with those set by `defaults`.
+/// Every target that runs a command takes it, and it works the same way for
+/// each: the target's commands run with the variables set in their job,
+/// and changing one runs them again.
 pub fn define_module(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_compiled(ctx, args, TargetKind::Module)
 }
 
-/// `bound_program(name, source, library =, include_dirs =, files =, after =, options =)`: a
+/// `bound_program(name, source, library =, include_dirs =, files =, after =, environment =, options =)`: a
 /// program compiled from one source file in a single step, with CRTBNDRPG,
 /// CRTSQLRPGI OBJTYPE(*PGM), CRTBNDCL and so on, rather than bound from
 /// modules by CRTPGM.
@@ -791,19 +821,20 @@ fn define_compiled(
         name,
         lib,
         definition,
+        environment: environment(&args)?,
         scope: ctx.scope,
         span: args.span,
     })?;
     Ok(Value::Target(target))
 }
 
-/// `program(name, sources..., library =, include_dirs =, files =, after =, bind =, options =, rpgle =, ...)`:
+/// `program(name, sources..., library =, include_dirs =, files =, after =, environment =, bind =, options =, rpgle =, ...)`:
 /// a program bound from the modules compiled from its sources and the modules
 /// and service programs in `bind`.
 ///
 /// Each source becomes a module named after the file, in the program's
-/// library, with the program's include directories, files and `after`, and its
-/// options for the source's language. Modules in `bind` are bound by copy after those, and
+/// library, with the program's include directories, files, `after` and
+/// `environment`, and its options for the source's language. Modules in `bind` are bound by copy after those, and
 /// service programs by reference. `bind` can also name a custom target's
 /// modules and service programs, or the custom target itself for all of them,
 /// in the order of its outputs.
@@ -819,7 +850,7 @@ pub fn define_program(ctx: &mut Context<'_>, args: Args) -> Result<Value, Runtim
     define_bound(ctx, args, TargetKind::Program)
 }
 
-/// `service_program(name, sources..., library =, include_dirs =, files =, after =, bind =, binder_source =, options =, rpgle =, ...)`:
+/// `service_program(name, sources..., library =, include_dirs =, files =, after =, environment =, bind =, binder_source =, options =, rpgle =, ...)`:
 /// a service program, with sources and binding as for `program`.
 ///
 /// `binder_source` is the path of a binder source stream file listing the
@@ -843,6 +874,7 @@ fn define_bound(
     let include_dirs = include_dirs(&args)?;
     let files = files(&args)?;
     let after = after(&args, COMPILE_AFTER_HINT)?;
+    let environment = environment(&args)?;
     let language_options = Language::ALL
         .into_iter()
         .map(|l| Ok((l, keyword_options(&args, l.name(), l.command())?)))
@@ -871,6 +903,7 @@ fn define_bound(
             name: module_name(path, span)?,
             lib: lib.clone(),
             definition: Definition::Module(module),
+            environment: environment.clone(),
             scope: ctx.scope,
             span,
         })?));
@@ -906,6 +939,7 @@ fn define_bound(
         name,
         lib,
         definition,
+        environment,
         scope: ctx.scope,
         span: args.span,
     })?;
@@ -943,13 +977,14 @@ fn define_external(
         name: object_name(&args.positional[0])?,
         lib: library(&args)?,
         definition: Definition::External(kind),
+        environment: Environment::new(),
         scope: ctx.scope,
         span: args.span,
     })?;
     Ok(Value::Target(target))
 }
 
-/// `command(name, source, program =, validity_checker =, prompt_override =, library =, options =)`:
+/// `command(name, source, program =, validity_checker =, prompt_override =, library =, environment =, options =)`:
 /// a command created from a command definition source file by CRTCMD.
 ///
 /// `program` runs the command, `validity_checker` checks its parameters
@@ -980,13 +1015,14 @@ pub fn define_command(ctx: &mut Context<'_>, args: Args) -> Result<Value, Runtim
         name,
         lib,
         definition: Definition::Command(command),
+        environment: environment(&args)?,
         scope: ctx.scope,
         span: args.span,
     })?;
     Ok(Value::Target(target))
 }
 
-/// `display_file(name, source, library =, files =, after =, options =)`: a
+/// `display_file(name, source, library =, files =, after =, environment =, options =)`: a
 /// display file created from a DDS source file by CRTDSPF.
 ///
 /// Modules and programs that use it name it in `files`. They are compiled
@@ -1009,13 +1045,14 @@ pub fn define_display_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, R
             files: files(&args)?,
             after: after(&args, COMPILE_AFTER_HINT)?,
         }),
+        environment: environment(&args)?,
         scope: ctx.scope,
         span: args.span,
     })?;
     Ok(Value::Target(target))
 }
 
-/// `custom_target(name, command, inputs =, parameters =, outputs =, library =, after =)`:
+/// `custom_target(name, command, inputs =, parameters =, outputs =, library =, after =, environment =)`:
 /// runs any CL command that creates objects, for what the build has no
 /// builtin for, such as SQL scripts with RUNSQLSTM.
 ///
@@ -1041,17 +1078,18 @@ pub fn define_display_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, R
 ///
 /// The name only identifies the target. The command runs with `library` as
 /// the current library, where most commands put what they create when it
-/// isn't qualified.
+/// isn't qualified, and with the variables in `environment` set, as for
+/// `module`.
 pub fn define_custom_target(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_custom(ctx, args, TargetKind::CustomTarget)
 }
 
-/// `custom_action(name, command, inputs =, parameters =, library =, after =)`:
+/// `custom_action(name, command, inputs =, parameters =, library =, after =, environment =)`:
 /// runs any CL command that creates nothing the build tracks, such as one
 /// granting authorities.
 ///
-/// It runs when what it uses changes, with `inputs`, `parameters` and
-/// `after` as for `custom_target`. Other targets can only name it in their
+/// It runs when what it uses changes, with `inputs`, `parameters`, `after`
+/// and `environment` as for `custom_target`. Other targets can only name it in their
 /// `after`, to run it first: running it again doesn't run them again.
 pub fn define_custom_action(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_custom(ctx, args, TargetKind::CustomAction)
@@ -1183,6 +1221,7 @@ fn define_custom(
         name,
         lib,
         definition,
+        environment: environment(&args)?,
         scope: ctx.scope,
         span: args.span,
     })?;
@@ -1236,16 +1275,17 @@ pub fn stream_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeEr
     Ok(Value::StreamFile(Rc::from(path.as_path())))
 }
 
-/// `defaults(library =, include_dirs =, program =, service_program =, command =, display_file =, rpgle =, ...)`: sets
+/// `defaults(library =, include_dirs =, environment =, program =, service_program =, command =, display_file =, rpgle =, ...)`: sets
 /// defaults for the targets of this build file and the ones it includes: the
 /// library of targets that don't give one, include directories searched
-/// after a module's own, and options for each command, which a target's own
-/// options override parameter by parameter.
+/// after a module's own, environment variables, which a target's own
+/// `environment` overrides variable by variable, and options for each
+/// command, which a target's own options override parameter by parameter.
 ///
 /// An included build file's defaults are combined with its includer's the
 /// same way: its library replaces the includer's, its include directories
-/// are searched first, and its options override the includer's parameter by
-/// parameter.
+/// are searched first, and its environment variables and options override
+/// the includer's one by one.
 ///
 /// There is no default for `bind`: binding to a module or service program
 /// makes a dependency, which should be visible where the target is defined.
@@ -1283,6 +1323,14 @@ pub fn defaults(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError
                 None => {
                     let dirs = paths(value)?;
                     defaults.include_dirs = Some(Spanned::new(dirs, keyword.span));
+                    None
+                }
+            },
+            "environment" => match &defaults.environment {
+                Some(first) => Some(first.span),
+                None => {
+                    let variables = variables(value)?;
+                    defaults.environment = Some(Spanned::new(variables, keyword.span));
                     None
                 }
             },
@@ -1460,6 +1508,52 @@ fn after(args: &Args, hint: &str) -> Result<Vec<Rc<Target>>, RuntimeError> {
         actions.push(action.clone());
     }
     Ok(actions)
+}
+
+/// The environment variables given with `environment`, if any.
+fn environment(args: &Args) -> Result<Environment, RuntimeError> {
+    args.keyword("environment")
+        .map_or(Ok(Environment::new()), variables)
+}
+
+/// Checks a dict of environment variables. A name can't be empty or hold
+/// `=`, which ends it, and neither a name nor a value can hold a control
+/// character, such as a line break, which a ninja file can't hold.
+fn variables(arg: &Spanned<Value>) -> Result<Environment, RuntimeError> {
+    let Value::Dict(entries) = &arg.node else {
+        unreachable!(
+            "the signature should guarantee a dict, found {}",
+            arg.node.ty()
+        );
+    };
+    let invalid = |message| invalid(arg.span, message);
+    let mut variables = Environment::new();
+    for (name, value) in entries.iter() {
+        if name.is_empty() {
+            return Err(invalid(
+                "an environment variable's name can't be empty".to_owned(),
+            ));
+        }
+        if name.contains('=') {
+            return Err(invalid(format!(
+                "{name:?} is not an environment variable's name, as it contains `=`"
+            )));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(invalid(format!(
+                "{name:?} is not an environment variable's name, as it contains a control \
+                 character"
+            )));
+        }
+        let value = string(value);
+        if value.chars().any(char::is_control) {
+            return Err(invalid(format!(
+                "the value of `{name}` can't contain a control character, such as a line break"
+            )));
+        }
+        variables.insert(name.clone(), value.clone());
+    }
+    Ok(variables)
 }
 
 fn include_dirs(args: &Args) -> Result<Vec<Rc<str>>, RuntimeError> {
@@ -1898,6 +1992,33 @@ mod tests {
         );
         assert!(module(program.modules[2].target()).options.is_empty());
         assert!(Rc::ptr_eq(program.modules[2].target(), &build.targets()[0]));
+    }
+
+    #[test]
+    fn environment_errors() {
+        assert_eq!(
+            error(r#"module("m", "m.rpgle", environment = {"": "x"});"#),
+            "an environment variable's name can't be empty"
+        );
+        assert_eq!(
+            error(r#"module("m", "m.rpgle", environment = {"A=B": "x"});"#),
+            "\"A=B\" is not an environment variable's name, as it contains `=`"
+        );
+        assert_eq!(
+            error(r#"defaults(environment = {"A": "x\ny"});"#),
+            "the value of `A` can't contain a control character, such as a line break"
+        );
+        assert!(
+            error(r#"custom_action("a", "x", environment = {"A": 1});"#).contains("environment")
+        );
+        assert_eq!(
+            error(r#"defaults(environment = {}); defaults(environment = {});"#),
+            error(r#"defaults(rpgle = {}); defaults(rpgle = {});"#).replace("rpgle", "environment")
+        );
+        assert!(
+            error(r#"external_module("x", library = "l", environment = {});"#)
+                .contains("no keyword argument `environment`")
+        );
     }
 
     #[test]

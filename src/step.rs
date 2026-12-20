@@ -2,13 +2,14 @@
 //!
 //! ```text
 //! ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>]
-//!         [--source <path> --source-member <member path>]
+//!         [--env <name>=<value>]... [--source <path> --source-member <member path>]
 //!         [--events <member path> --depfile <path>] -- <CL command>
 //! ```
 //!
 //! It makes `--curlib` the current library of its job, so the command finds
-//! the objects it refers to without a library, then runs the command in a
-//! job of its own, which inherits that library list. For a compile, it then copies the events member to a stream
+//! the objects it refers to without a library, and sets each `--env`
+//! variable in it with ADDENVVAR, then runs the command in a job of its own,
+//! which inherits that library list and those variables. For a compile, it then copies the events member to a stream
 //! file next to the depfile and writes the depfile from it, naming
 //! `--target` as what depends on the files the compile read.
 //!
@@ -45,6 +46,8 @@ pub struct Args {
     /// The IFS paths of the objects the command must create or change.
     pub outputs: Vec<String>,
     pub curlib: Option<String>,
+    /// Environment variables to set in the job, by name, in order.
+    pub environment: Vec<(String, String)>,
     pub source_member: Option<SourceMember>,
     pub events: Option<Events>,
     pub command: String,
@@ -65,7 +68,7 @@ pub struct Events {
     pub depfile: PathBuf,
 }
 
-pub const USAGE: &str = "usage: ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>] [--source <path> --source-member <member>] [--events <member> --depfile <path>] -- <CL command>";
+pub const USAGE: &str = "usage: ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>] [--env <name>=<value>]... [--source <path> --source-member <member>] [--events <member> --depfile <path>] -- <CL command>";
 
 impl Args {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
@@ -75,6 +78,7 @@ impl Args {
         let (mut source, mut source_member) = (None, None);
         let mut touch = false;
         let mut outputs = Vec::new();
+        let mut environment = Vec::new();
         while let Some(arg) = args.next() {
             let slot = match arg.as_str() {
                 "--touch" => {
@@ -87,6 +91,20 @@ impl Args {
                         return Err(format!("`{output}` is not the IFS path of an object"));
                     }
                     outputs.push(output);
+                    continue;
+                }
+                "--env" => {
+                    let variable = args.next().ok_or("`--env` needs a value")?;
+                    match variable.split_once('=') {
+                        Some((name, value)) if !name.is_empty() => {
+                            environment.push((name.to_owned(), value.to_owned()));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "`{variable}` is not an environment variable, as <name>=<value>"
+                            ));
+                        }
+                    }
                     continue;
                 }
                 "--target" => &mut target,
@@ -153,6 +171,7 @@ impl Args {
             touch,
             outputs,
             curlib,
+            environment,
             source_member,
             events,
             command,
@@ -167,6 +186,16 @@ pub fn run(args: &Args) -> Result<bool, String> {
         && !cl(&format!("CHGCURLIB CURLIB({lib})"), Job::This)?
     {
         return Err(format!("couldn't make `{lib}` the current library"));
+    }
+    for (name, value) in &args.environment {
+        let command = format!(
+            "ADDENVVAR ENVVAR({}) VALUE({}) LEVEL(*JOB) REPLACE(*YES)",
+            cl_string(name),
+            cl_string(value)
+        );
+        if !cl(&command, Job::This)? {
+            return Err(format!("couldn't set the environment variable `{name}`"));
+        }
     }
     let job = match &args.source_member {
         Some(source_member) => {
@@ -404,6 +433,7 @@ mod tests {
                 touch: false,
                 outputs: Vec::new(),
                 curlib: None,
+                environment: Vec::new(),
                 source_member: None,
                 events: Some(Events {
                     member: "/e".into(),
@@ -446,6 +476,25 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn environment() {
+        let args = parse(&[
+            "--target", "/t", "--env", "A=1", "--env", "B=x=y", "--env", "C=", "--", "X",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.environment,
+            [
+                ("A".to_owned(), "1".to_owned()),
+                ("B".to_owned(), "x=y".to_owned()),
+                ("C".to_owned(), String::new()),
+            ]
+        );
+        assert!(parse(&["--target", "/t", "--env", "A", "--", "X"]).is_err());
+        assert!(parse(&["--target", "/t", "--env", "=1", "--", "X"]).is_err());
+        assert!(parse(&["--target", "/t", "--env"]).is_err());
     }
 
     #[test]

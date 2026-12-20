@@ -9,7 +9,7 @@
 
 pub use crate::cl::ObjectType;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -96,6 +96,10 @@ pub struct Step {
     /// Whether the build checks that the command created or changed each of
     /// its objects, for a command it doesn't know: a custom target's.
     pub check_outputs: bool,
+    /// Environment variables to set in the command's job, by name: the
+    /// defaults of each build file from the root inwards, then the
+    /// target's own, each overriding the ones before.
+    pub environment: Vec<(Rc<str>, Rc<str>)>,
     /// The target's definition in the build file.
     pub span: Span,
 }
@@ -306,7 +310,8 @@ impl<'a> Lowering<'a> {
                 self.builtin(target, object)
             }
         };
-        if let Some(step) = step {
+        if let Some(mut step) = step {
+            step.environment = self.environment(target);
             self.push(target, step);
         }
     }
@@ -369,6 +374,7 @@ impl<'a> Lowering<'a> {
                     lib,
                     output: Output::Objects(vec![object]),
                     check_outputs: false,
+                    environment: Vec::new(),
                     command: Invocation {
                         name: command.name.into(),
                         params,
@@ -438,6 +444,7 @@ impl<'a> Lowering<'a> {
                     lib,
                     output: Output::Objects(vec![object]),
                     check_outputs: false,
+                    environment: Vec::new(),
                     command: Invocation {
                         name: command.name.into(),
                         params,
@@ -489,6 +496,7 @@ impl<'a> Lowering<'a> {
                     lib,
                     output: Output::Objects(vec![object]),
                     check_outputs: false,
+                    environment: Vec::new(),
                     command: Invocation {
                         name: cl::CRTCMD.name.into(),
                         params,
@@ -533,6 +541,7 @@ impl<'a> Lowering<'a> {
                     lib,
                     output: Output::Objects(vec![object]),
                     check_outputs: false,
+                    environment: Vec::new(),
                     command: Invocation {
                         name: cl::CRTDSPF.name.into(),
                         params,
@@ -599,6 +608,7 @@ impl<'a> Lowering<'a> {
             order_only: self.targets(&custom.after)?,
             events: None,
             check_outputs: target.kind() == TargetKind::CustomTarget,
+            environment: Vec::new(),
             span: target.span,
         })
     }
@@ -704,6 +714,26 @@ impl<'a> Lowering<'a> {
             }
         }
         dirs.iter().map(|dir| self.path(dir)).collect()
+    }
+
+    /// The environment variables of `target`'s commands: the defaults of
+    /// each build file from the root inwards, then its own, each overriding
+    /// the ones before.
+    fn environment(&self, target: &Target) -> Vec<(Rc<str>, Rc<str>)> {
+        let chain: Vec<_> = self.build.scope_chain(target.scope).collect();
+        let mut merged = BTreeMap::new();
+        for (_, scope) in chain.iter().rev() {
+            if let Some(defaults) = &scope.defaults.environment {
+                merged.extend(defaults.node.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        merged.extend(
+            target
+                .environment
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        merged.into_iter().collect()
     }
 
     /// The parameters for `command` from the defaults of each build file
@@ -1066,6 +1096,52 @@ mod tests {
             Some(Path::new("/home/me/proj/pw/src/s.bnd"))
         );
         assert_eq!(srvpgm.events, None);
+    }
+
+    #[test]
+    fn environment() {
+        let files: HashMap<&str, &str> = HashMap::from([(
+            "/home/me/proj/pw/ob.build",
+            r#"defaults(environment = {"B": "pw", "C": "pw"});
+               program("p", "p.rpgle", environment = {"C": "own", "D": "own"});"#,
+        )]);
+        let parsed = parse(
+            r#"defaults(library = "l", environment = {"A": "root", "B": "root"});
+               m = module("m", "m.rpgle");
+               subdir("pw");
+               external_module("x", library = "v");
+               custom_target("t", "crtdtaara", outputs = [object("t", "dtaara")],
+                   environment = {"A": ""});"#,
+        );
+        let mut interpreter = Interpreter::new(std::io::sink())
+            .root("/home/me/proj")
+            .read_with(move |path| {
+                let text = files
+                    .get(path.to_str().unwrap())
+                    .ok_or(std::io::ErrorKind::NotFound);
+                Ok(text?.to_string())
+            });
+        interpreter.run(&parsed.ast).unwrap();
+        let graph = lower(interpreter.build(), Path::new("/home/me/proj")).unwrap();
+        let environments: Vec<(String, Vec<String>)> = graph
+            .steps
+            .iter()
+            .map(|step| {
+                let variables = step.environment.iter().map(|(k, v)| format!("{k}={v}"));
+                (step.to_string(), variables.collect())
+            })
+            .collect();
+        let all = |vars: &[&str]| vars.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            environments,
+            [
+                ("L/M".to_owned(), all(&["A=root", "B=root"])),
+                // A program's module gets the program's variables too.
+                ("L/P".to_owned(), all(&["A=root", "B=pw", "C=own", "D=own"])),
+                ("L/P".to_owned(), all(&["A=root", "B=pw", "C=own", "D=own"])),
+                ("L/T".to_owned(), all(&["A=", "B=root"])),
+            ]
+        );
     }
 
     #[test]

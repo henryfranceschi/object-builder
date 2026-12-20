@@ -6,7 +6,7 @@
 //! Ninja runs in the build directory, and keeps depfiles under `deps/`.
 //!
 //! Ninja also rebuilds a step when its command changes, so changing a
-//! target's options rebuilds it, and regenerates `build.ninja` when a build
+//! target's options or environment variables rebuilds it, and regenerates `build.ninja` when a build
 //! file changes.
 //!
 //! A step that binds a module depends on the module itself. One that binds a
@@ -172,15 +172,19 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     // The target's library is the current one while it is built, so the
     // command finds objects it names without a library, such as the files a
     // program uses, in it.
-    let curlib = format!("--curlib {}", shell_quote(&step.lib));
+    let mut job = format!("--curlib {}", shell_quote(&step.lib));
+    // Part of the command, so changing a variable runs the step again.
+    for (name, value) in &step.environment {
+        write!(job, " --env {}", shell_quote(&format!("{name}={value}"))).unwrap();
+    }
     let mut args = if step.check_outputs {
-        let mut args = curlib;
+        let mut args = job;
         for output in &outputs {
             write!(args, " --output {}", shell_quote(output)).unwrap();
         }
         args
     } else {
-        format!("--target {} {curlib}", shell_quote(&outputs[0]))
+        format!("--target {} {job}", shell_quote(&outputs[0]))
     };
     if step.output == Output::Action {
         // An action creates nothing, so `ob step` writes the target itself.
@@ -650,6 +654,23 @@ mod tests {
         assert!(ninja.contains("\nbuild actions/L/AFTER: bind || actions/L/GRANT\n"));
         assert!(ninja.contains(
             "\nbuild /QSYS.LIB/L.LIB/P.MODULE: compile /proj/p.sqlrpgle stamps/L/U.FILE.fmt\n"
+        ));
+    }
+
+    #[test]
+    fn environment() {
+        let ninja = generate_src(
+            r#"defaults(library = "l", environment = {"QIBM_RPG_PPSRCFILE_LENGTH": "240"});
+               module("m", "m.rpgle", environment = {"MODE": "it's $1"});
+               custom_action("a", "dspjob", environment = {"QIBM_RPG_PPSRCFILE_LENGTH": ""});"#,
+        )
+        .unwrap();
+        assert!(ninja.contains(
+            "  args = --target /QSYS.LIB/L.LIB/M.MODULE --curlib L \
+             --env 'MODE=it'\\''s $$1' --env QIBM_RPG_PPSRCFILE_LENGTH=240 --events"
+        ));
+        assert!(ninja.contains(
+            "  args = --target actions/L/A --curlib L --env QIBM_RPG_PPSRCFILE_LENGTH= --touch"
         ));
     }
 
