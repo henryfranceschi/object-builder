@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use super::builtins::{Args, Context};
 use super::error::RuntimeError;
-use super::schema::{Field, NUM, QUOTED, STR, Schema};
+use super::schema::{BOOL, Field, NUM, QUOTED, STR, Schema};
 use super::value::{Type, Value};
 use crate::ast::{Ident, Spanned};
 use crate::cl::{self, ClValue, Command, Language, ObjectType, Options};
@@ -198,6 +198,9 @@ pub struct Custom {
     pub outputs: Vec<ObjectDecl>,
     /// Actions to run first, which don't make the command run again.
     pub after: Vec<Rc<Target>>,
+    /// Whether the command runs in a new job, as one that starts a PASE
+    /// program must.
+    pub new_job: bool,
 }
 
 /// An object a custom target creates, made by `object(name, type)`.
@@ -550,6 +553,7 @@ const LIBRARY: Field = Field::optional("library", STR);
 const INCLUDE_DIRS: Field = Field::optional("include_dirs", Schema::Array(&STR));
 /// Environment variables by name, each a string written as is.
 const ENVIRONMENT: Field = Field::optional("environment", Schema::Map(&STR));
+const NEW_JOB: Field = Field::optional("new_job", BOOL);
 /// Custom targets and their objects must be files, which [`files`] checks.
 const FILES: Field = Field::optional(
     "files",
@@ -706,6 +710,7 @@ pub const CUSTOM_TARGET_KEYWORDS: &[Field] = &[
     Field::required("outputs", Schema::Array(&Schema::Type(Type::Object))),
     AFTER,
     ENVIRONMENT,
+    NEW_JOB,
 ];
 
 pub const CUSTOM_ACTION_KEYWORDS: &[Field] = &[
@@ -714,6 +719,7 @@ pub const CUSTOM_ACTION_KEYWORDS: &[Field] = &[
     Field::optional("parameters", PARAMETERS),
     AFTER,
     ENVIRONMENT,
+    NEW_JOB,
 ];
 
 pub const OBJECT_KEYWORDS: &[Field] = &[LIBRARY];
@@ -1052,7 +1058,7 @@ pub fn define_display_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, R
     Ok(Value::Target(target))
 }
 
-/// `custom_target(name, command, inputs =, parameters =, outputs =, library =, after =, environment =)`:
+/// `custom_target(name, command, inputs =, parameters =, outputs =, library =, after =, environment =, new_job =)`:
 /// runs any CL command that creates objects, for what the build has no
 /// builtin for, such as SQL scripts with RUNSQLSTM.
 ///
@@ -1080,16 +1086,22 @@ pub fn define_display_file(ctx: &mut Context<'_>, args: Args) -> Result<Value, R
 /// the current library, where most commands put what they create when it
 /// isn't qualified, and with the variables in `environment` set, as for
 /// `module`.
+///
+/// `new_job = true` runs the command in a job of its own, which it needs if
+/// it starts a PASE program, such as one called through QP2SHELL: each
+/// command otherwise runs in the job of the build's own PASE program, and a
+/// job can only run one. C++ compiles always run in a new job, for that
+/// reason.
 pub fn define_custom_target(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_custom(ctx, args, TargetKind::CustomTarget)
 }
 
-/// `custom_action(name, command, inputs =, parameters =, library =, after =, environment =)`:
+/// `custom_action(name, command, inputs =, parameters =, library =, after =, environment =, new_job =)`:
 /// runs any CL command that creates nothing the build tracks, such as one
 /// granting authorities.
 ///
-/// It runs when what it uses changes, with `inputs`, `parameters`, `after`
-/// and `environment` as for `custom_target`. Other targets can only name it in their
+/// It runs when what it uses changes, with `inputs`, `parameters`, `after`,
+/// `environment` and `new_job` as for `custom_target`. Other targets can only name it in their
 /// `after`, to run it first: running it again doesn't run them again.
 pub fn define_custom_action(ctx: &mut Context<'_>, args: Args) -> Result<Value, RuntimeError> {
     define_custom(ctx, args, TargetKind::CustomAction)
@@ -1212,6 +1224,7 @@ fn define_custom(
         inputs,
         outputs,
         after: after(&args, CUSTOM_AFTER_HINT)?,
+        new_job: matches!(args.keyword("new_job"), Some(arg) if arg.node == Value::Bool(true)),
     };
     let definition = match kind {
         TargetKind::CustomTarget => Definition::CustomTarget(custom),

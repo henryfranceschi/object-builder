@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 
-# On IBM i, `ob signatures` reads service program signatures through it.
+# On IBM i, `ob step` runs CL commands through it, and `ob signatures` and
+# `ob formats` read service program signatures and record formats.
 [target.'cfg(target_os = "aix")'.dependencies]
 ibmi = { path = "../ibmi/crates/ibmi" }

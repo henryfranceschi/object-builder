@@ -2,16 +2,24 @@
 //!
 //! ```text
 //! ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>]
-//!         [--env <name>=<value>]... [--source <path> --source-member <member path>]
+//!         [--env <name>=<value>]... [--new-job]
+//!         [--source <path> --source-member <member path>]
 //!         [--events <member path> --depfile <path>] -- <CL command>
 //! ```
 //!
 //! It makes `--curlib` the current library of its job, so the command finds
 //! the objects it refers to without a library, and sets each `--env`
-//! variable in it with ADDENVVAR, then runs the command in a job of its own,
-//! which inherits that library list and those variables. For a compile, it then copies the events member to a stream
-//! file next to the depfile and writes the depfile from it, naming
+//! variable in it with ADDENVVAR, then runs the command in the same job.
+//! The messages of each command are written out, diagnostics and escape
+//! messages to stderr. For a compile, it then copies the events member to a
+//! stream file next to the depfile and writes the depfile from it, naming
 //! `--target` as what depends on the files the compile read.
+//!
+//! With `--new-job`, the command runs in a new job instead, which starts
+//! with this one's library list and environment variables. A job can only
+//! run one PASE program at a time, and this one is, so that is for commands
+//! that start one, such as CRTCPPMOD, whose front end runs in PASE: in this
+//! job, they fail with CPFB9C7.
 //!
 //! For a command the build doesn't know, a custom target's, each `--output`
 //! is an object the command must create or change: if one is missing
@@ -20,9 +28,7 @@
 //!
 //! For a command that can't read stream files, `--source` is copied to
 //! `--source-member`, a member of a source file in QTEMP, which is created.
-//! QTEMP belongs to one job, so the command then runs in this process's job
-//! rather than its own. Such commands don't run PASE programs, which is the
-//! reason for a job of their own.
+//! QTEMP belongs to one job, so this can't go with `--new-job`.
 //!
 //! Each step is a process, and so an IBM i job, which is slow to start; a
 //! backend with persistent jobs is planned for that.
@@ -48,6 +54,9 @@ pub struct Args {
     pub curlib: Option<String>,
     /// Environment variables to set in the job, by name, in order.
     pub environment: Vec<(String, String)>,
+    /// Whether to run the command in a new job, for one that starts a PASE
+    /// program.
+    pub new_job: bool,
     pub source_member: Option<SourceMember>,
     pub events: Option<Events>,
     pub command: String,
@@ -68,7 +77,7 @@ pub struct Events {
     pub depfile: PathBuf,
 }
 
-pub const USAGE: &str = "usage: ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>] [--env <name>=<value>]... [--source <path> --source-member <member>] [--events <member> --depfile <path>] -- <CL command>";
+pub const USAGE: &str = "usage: ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>] [--env <name>=<value>]... [--new-job] [--source <path> --source-member <member>] [--events <member> --depfile <path>] -- <CL command>";
 
 impl Args {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
@@ -76,13 +85,17 @@ impl Args {
         let (mut target, mut curlib, mut member, mut depfile, mut command) =
             (None, None, None, None, None);
         let (mut source, mut source_member) = (None, None);
-        let mut touch = false;
+        let (mut touch, mut new_job) = (false, false);
         let mut outputs = Vec::new();
         let mut environment = Vec::new();
         while let Some(arg) = args.next() {
             let slot = match arg.as_str() {
                 "--touch" => {
                     touch = true;
+                    continue;
+                }
+                "--new-job" => {
+                    new_job = true;
                     continue;
                 }
                 "--output" => {
@@ -158,6 +171,13 @@ impl Args {
             (None, None) => None,
             _ => return Err("`--source` and `--source-member` go together".to_owned()),
         };
+        if new_job && source_member.is_some() {
+            return Err(
+                "`--new-job` and `--source-member` don't go together, as the member is in this \
+                 job's QTEMP"
+                    .to_owned(),
+            );
+        }
         if touch && events.is_some() {
             return Err(
                 "`--touch` is for commands that create nothing, which have no events".to_owned(),
@@ -172,6 +192,7 @@ impl Args {
             outputs,
             curlib,
             environment,
+            new_job,
             source_member,
             events,
             command,
@@ -183,7 +204,7 @@ impl Args {
 /// failure of the step itself, such as an unreadable events file.
 pub fn run(args: &Args) -> Result<bool, String> {
     if let Some(lib) = &args.curlib
-        && !cl(&format!("CHGCURLIB CURLIB({lib})"), Job::This)?
+        && !cl(&format!("CHGCURLIB CURLIB({lib})"))?
     {
         return Err(format!("couldn't make `{lib}` the current library"));
     }
@@ -193,19 +214,20 @@ pub fn run(args: &Args) -> Result<bool, String> {
             cl_string(name),
             cl_string(value)
         );
-        if !cl(&command, Job::This)? {
+        if !cl(&command)? {
             return Err(format!("couldn't set the environment variable `{name}`"));
         }
     }
-    let job = match &args.source_member {
-        Some(source_member) => {
-            copy_source(source_member)?;
-            Job::This
-        }
-        None => Job::Spawned,
-    };
+    if let Some(source_member) = &args.source_member {
+        copy_source(source_member)?;
+    }
     let start = SystemTime::now();
-    if !cl(&args.command, job)? {
+    let succeeded = if args.new_job {
+        cl_in_new_job(&args.command)?
+    } else {
+        cl(&args.command)?
+    };
+    if !succeeded {
         return Ok(false);
     }
     check_outputs(Path::new("/"), &args.outputs, start)?;
@@ -280,21 +302,15 @@ fn output_name(path: &str) -> Option<String> {
 fn copy_source(source_member: &SourceMember) -> Result<(), String> {
     let file = qtemp_source_file(&source_member.member).expect("checked when parsed");
     // A record holds 80 characters of source, the most DDS reads.
-    if !cl(
-        &format!("CRTSRCPF FILE(QTEMP/{file}) RCDLEN(92)"),
-        Job::This,
-    )? {
+    if !cl(&format!("CRTSRCPF FILE(QTEMP/{file}) RCDLEN(92)"))? {
         return Err(format!("couldn't create the source file QTEMP/{file}"));
     }
     let source = absolute(&source_member.source)?;
-    let copied = cl(
-        &format!(
-            "CPYFRMSTMF FROMSTMF({}) TOMBR({}) MBROPT(*REPLACE)",
-            cl_string(&source.to_string_lossy()),
-            cl_string(&source_member.member),
-        ),
-        Job::This,
-    )?;
+    let copied = cl(&format!(
+        "CPYFRMSTMF FROMSTMF({}) TOMBR({}) MBROPT(*REPLACE)",
+        cl_string(&source.to_string_lossy()),
+        cl_string(&source_member.member),
+    ))?;
     if !copied {
         return Err(format!(
             "couldn't copy `{}` to `{}`",
@@ -329,14 +345,11 @@ fn write_depfile(target: &str, events: &Events) -> Result<(), String> {
     // CPYTOSTMF wants an absolute path, as the job's current directory may
     // not be ours.
     let copy = absolute(&copy)?;
-    let copied = cl(
-        &format!(
-            "CPYTOSTMF FROMMBR({}) TOSTMF({}) STMFOPT(*REPLACE) STMFCCSID(1208)",
-            cl_string(&events.member),
-            cl_string(&copy.to_string_lossy()),
-        ),
-        Job::This,
-    )?;
+    let copied = cl(&format!(
+        "CPYTOSTMF FROMMBR({}) TOSTMF({}) STMFOPT(*REPLACE) STMFCCSID(1208)",
+        cl_string(&events.member),
+        cl_string(&copy.to_string_lossy()),
+    ))?;
     if !copied {
         return Err(format!(
             "couldn't copy the events member `{}`",
@@ -350,22 +363,53 @@ fn write_depfile(target: &str, events: &Events) -> Result<(), String> {
         .map_err(|err| format!("can't write `{}`: {err}", events.depfile.display()))
 }
 
-/// Where a CL command runs.
-#[derive(Clone, Copy)]
-enum Job {
-    /// This process's job, so its changes, such as to the library list,
-    /// last for the commands after it.
-    This,
-    /// A new job, which starts with this one's library list. Needed for
-    /// commands that run PASE programs, such as the C++ compiler, because a
-    /// job can only run one PASE program, and this one is.
-    Spawned,
+/// Runs a CL command in this job, returning whether it succeeded, and
+/// writes out its messages.
+#[cfg(target_os = "aix")]
+fn cl(command: &str) -> Result<bool, String> {
+    use ibmi::cl::{Command, Error};
+
+    // The command is the build's, as the build file gave it, not data to
+    // quote.
+    let (succeeded, messages) = match Command::new(command).output() {
+        Ok(output) => (true, output.messages),
+        Err(Error::Failed { messages }) => (false, messages.into_vec()),
+        Err(err) => return Err(format!("can't run `{command}`: {err}")),
+    };
+    for message in &messages {
+        use ibmi::message::MessageType;
+        match message.message_type {
+            MessageType::Escape | MessageType::Diagnostic => eprintln!("{message}"),
+            _ => println!("{message}"),
+        }
+    }
+    let starts_pase = |m: &ibmi::message::ProgramMessage| {
+        m.id.is_some_and(|id| id.to_string() == PASE_ALREADY_RUNNING)
+    };
+    if !succeeded && messages.iter().any(starts_pase) {
+        eprintln!("{NEW_JOB_HINT}");
+    }
+    Ok(succeeded)
 }
 
-/// Runs a CL command, returning whether it succeeded. Its messages go to
-/// stdout, and errors to stderr.
+/// The message a command gets when it starts a PASE program in a job that
+/// is already running one.
 #[cfg(target_os = "aix")]
-fn cl(command: &str, job: Job) -> Result<bool, String> {
+const PASE_ALREADY_RUNNING: &str = "CPFB9C7";
+
+#[cfg(target_os = "aix")]
+const NEW_JOB_HINT: &str = "ob: the command starts a PASE program, which can't run in the job of \
+                            `ob step`, as it is one: for a custom target or action, give it \
+                            `new_job = true`";
+
+/// Runs a CL command in a new job, which starts with this one's library list
+/// and environment variables, returning whether it succeeded. Its messages
+/// go to stdout, and errors to stderr.
+///
+/// This uses PASE's systemCL, until the ibmi crate can run a command in a
+/// new job.
+#[cfg(target_os = "aix")]
+fn cl_in_new_job(command: &str) -> Result<bool, String> {
     use std::ffi::{CString, c_char, c_int};
 
     unsafe extern "C" {
@@ -379,10 +423,7 @@ fn cl(command: &str, job: Job) -> Result<bool, String> {
 
     let command =
         CString::new(command).map_err(|_| format!("`{command}` contains a NUL character"))?;
-    let mut flags = SYSTEMCL_MSG_STDOUT | SYSTEMCL_MSG_STDERR;
-    if let Job::Spawned = job {
-        flags |= SYSTEMCL_SPAWN;
-    }
+    let flags = SYSTEMCL_MSG_STDOUT | SYSTEMCL_MSG_STDERR | SYSTEMCL_SPAWN;
     // SAFETY: `command` is a valid NUL-terminated string.
     let status = unsafe { systemCL(command.as_ptr(), flags) };
     Ok(status == 0)
@@ -390,12 +431,17 @@ fn cl(command: &str, job: Job) -> Result<bool, String> {
 
 /// Off IBM i, runs the command with a `system` utility, for testing.
 #[cfg(not(target_os = "aix"))]
-fn cl(command: &str, _job: Job) -> Result<bool, String> {
+fn cl(command: &str) -> Result<bool, String> {
     std::process::Command::new("system")
         .arg(command)
         .status()
         .map(|status| status.success())
         .map_err(|err| format!("can't run `system`: {err}"))
+}
+
+#[cfg(not(target_os = "aix"))]
+fn cl_in_new_job(command: &str) -> Result<bool, String> {
+    cl(command)
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, String> {
@@ -434,6 +480,7 @@ mod tests {
                 outputs: Vec::new(),
                 curlib: None,
                 environment: Vec::new(),
+                new_job: false,
                 source_member: None,
                 events: Some(Events {
                     member: "/e".into(),
@@ -539,6 +586,31 @@ mod tests {
             )
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn new_job() {
+        assert!(
+            parse(&["--target", "/t", "--new-job", "--", "X"])
+                .unwrap()
+                .new_job
+        );
+        assert!(!parse(&["--target", "/t", "--", "X"]).unwrap().new_job);
+        assert!(
+            parse(&[
+                "--target",
+                "/t",
+                "--new-job",
+                "--source",
+                "s",
+                "--source-member",
+                "/QSYS.LIB/QTEMP.LIB/QDDSSRC.FILE/S.MBR",
+                "--",
+                "X"
+            ])
+            .unwrap_err()
+            .contains("don't go together")
+        );
     }
 
     #[test]

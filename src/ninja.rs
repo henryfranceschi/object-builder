@@ -173,6 +173,9 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
     // command finds objects it names without a library, such as the files a
     // program uses, in it.
     let mut job = format!("--curlib {}", shell_quote(&step.lib));
+    if step.new_job {
+        job.push_str(" --new-job");
+    }
     // Part of the command, so changing a variable runs the step again.
     for (name, value) in &step.environment {
         write!(job, " --env {}", shell_quote(&format!("{name}={value}"))).unwrap();
@@ -672,6 +675,24 @@ mod tests {
         assert!(ninja.contains(
             "  args = --target actions/L/A --curlib L --env QIBM_RPG_PPSRCFILE_LENGTH= --touch"
         ));
+    }
+
+    #[test]
+    fn new_job() {
+        let ninja = generate_src(
+            r#"defaults(library = "l");
+               module("m", "m.cpp");
+               custom_action("a", "call", new_job = true, environment = {"A": "1"});"#,
+        )
+        .unwrap();
+        assert!(
+            ninja.contains(
+                "  args = --target /QSYS.LIB/L.LIB/M.MODULE --curlib L --new-job --events"
+            )
+        );
+        assert!(
+            ninja.contains("  args = --target actions/L/A --curlib L --new-job --env A=1 --touch")
+        );
     }
 
     /// A compile waits for the actions in `after`, without depending on them.

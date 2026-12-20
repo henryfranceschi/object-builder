@@ -96,6 +96,10 @@ pub struct Step {
     /// Whether the build checks that the command created or changed each of
     /// its objects, for a command it doesn't know: a custom target's.
     pub check_outputs: bool,
+    /// Whether the command runs in a new job, as one that starts a PASE
+    /// program must: a C++ compile, whose front end runs in PASE, or a
+    /// custom target given `new_job = true`.
+    pub new_job: bool,
     /// Environment variables to set in the command's job, by name: the
     /// defaults of each build file from the root inwards, then the
     /// target's own, each overriding the ones before.
@@ -374,6 +378,8 @@ impl<'a> Lowering<'a> {
                     lib,
                     output: Output::Objects(vec![object]),
                     check_outputs: false,
+                    // The C++ compiler's front end runs in PASE.
+                    new_job: module.language == Language::Cpp,
                     environment: Vec::new(),
                     command: Invocation {
                         name: command.name.into(),
@@ -444,6 +450,7 @@ impl<'a> Lowering<'a> {
                     lib,
                     output: Output::Objects(vec![object]),
                     check_outputs: false,
+                    new_job: false,
                     environment: Vec::new(),
                     command: Invocation {
                         name: command.name.into(),
@@ -496,6 +503,7 @@ impl<'a> Lowering<'a> {
                     lib,
                     output: Output::Objects(vec![object]),
                     check_outputs: false,
+                    new_job: false,
                     environment: Vec::new(),
                     command: Invocation {
                         name: cl::CRTCMD.name.into(),
@@ -541,6 +549,7 @@ impl<'a> Lowering<'a> {
                     lib,
                     output: Output::Objects(vec![object]),
                     check_outputs: false,
+                    new_job: false,
                     environment: Vec::new(),
                     command: Invocation {
                         name: cl::CRTDSPF.name.into(),
@@ -608,6 +617,7 @@ impl<'a> Lowering<'a> {
             order_only: self.targets(&custom.after)?,
             events: None,
             check_outputs: target.kind() == TargetKind::CustomTarget,
+            new_job: custom.new_job,
             environment: Vec::new(),
             span: target.span,
         })
@@ -1096,6 +1106,39 @@ mod tests {
             Some(Path::new("/home/me/proj/pw/src/s.bnd"))
         );
         assert_eq!(srvpgm.events, None);
+    }
+
+    #[test]
+    fn new_job() {
+        let graph = lower_src(
+            r#"defaults(library = "l");
+               module("m", "m.cpp");
+               bound_program("b", "b.cpp");
+               program("p", "p.c", "q.cpp");
+               custom_action("pase", "call", new_job = true);
+               custom_action("ile", "dspjob", new_job = false);
+               custom_target("t", "crtdtaara", outputs = [object("t", "dtaara")]);"#,
+        )
+        .unwrap();
+        let new_jobs: Vec<_> = graph
+            .steps
+            .iter()
+            .map(|step| (step.name.to_string(), step.new_job))
+            .collect();
+        let expected = [
+            ("M", true),
+            ("B", true),
+            ("P", false),
+            ("Q", true),
+            ("P", false),
+            ("PASE", true),
+            ("ILE", false),
+            ("T", false),
+        ];
+        assert_eq!(
+            new_jobs,
+            expected.map(|(name, new_job)| (name.to_owned(), new_job))
+        );
     }
 
     #[test]
