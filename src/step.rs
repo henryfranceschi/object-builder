@@ -4,16 +4,24 @@
 //! ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>]
 //!         [--env <name>=<value>]... [--new-job]
 //!         [--source <path> --source-member <member path>]
-//!         [--events <member path> --depfile <path>] -- <CL command>
+//!         [--events <member path> --events-copy <path> --depfile <path>]
+//!         -- <CL command>
 //! ```
 //!
 //! It makes `--curlib` the current library of its job, so the command finds
 //! the objects it refers to without a library, and sets each `--env`
 //! variable in it with ADDENVVAR, then runs the command in the same job.
 //! The messages of each command are written out, diagnostics and escape
-//! messages to stderr. For a compile, it then copies the events member to a
-//! stream file next to the depfile and writes the depfile from it, naming
-//! `--target` as what depends on the files the compile read.
+//! messages to stderr.
+//!
+//! For a compile, it then copies the events member to `--events-copy`, a
+//! stream file, whether the compile succeeded or not, as the events hold
+//! its diagnostics, for tools that read them. A compile that failed before
+//! writing events leaves none, so a copy from an earlier compile is
+//! removed. If `--source` was copied to a member, the events name
+//! `--source` instead. Once the compile succeeds, the depfile is written
+//! from the events, naming `--target` as what depends on the files the
+//! compile read.
 //!
 //! With `--new-job`, the command runs in a new job instead, which starts
 //! with this one's library list and environment variables. A job can only
@@ -70,20 +78,22 @@ pub struct SourceMember {
     pub member: String,
 }
 
-/// Where a compile's events are, and the depfile to write from them.
+/// Where a compile's events are, where to copy them, and the depfile to
+/// write from them.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Events {
     pub member: String,
+    pub copy: PathBuf,
     pub depfile: PathBuf,
 }
 
-pub const USAGE: &str = "usage: ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>] [--env <name>=<value>]... [--new-job] [--source <path> --source-member <member>] [--events <member> --depfile <path>] -- <CL command>";
+pub const USAGE: &str = "usage: ob step (--target <path> [--touch] | --output <object path>...) [--curlib <lib>] [--env <name>=<value>]... [--new-job] [--source <path> --source-member <member>] [--events <member> --events-copy <path> --depfile <path>] -- <CL command>";
 
 impl Args {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut args = args.into_iter();
-        let (mut target, mut curlib, mut member, mut depfile, mut command) =
-            (None, None, None, None, None);
+        let (mut target, mut curlib, mut command) = (None, None, None);
+        let (mut member, mut copy, mut depfile) = (None, None, None);
         let (mut source, mut source_member) = (None, None);
         let (mut touch, mut new_job) = (false, false);
         let mut outputs = Vec::new();
@@ -123,6 +133,7 @@ impl Args {
                 "--target" => &mut target,
                 "--curlib" => &mut curlib,
                 "--events" => &mut member,
+                "--events-copy" => &mut copy,
                 "--depfile" => &mut depfile,
                 "--source" => &mut source,
                 "--source-member" => &mut source_member,
@@ -148,13 +159,16 @@ impl Args {
             _ => {}
         }
         let command = command.ok_or("the CL command is required, after `--`")?;
-        let events = match (member, depfile) {
-            (Some(member), Some(depfile)) => Some(Events {
+        let events = match (member, copy, depfile) {
+            (Some(member), Some(copy), Some(depfile)) => Some(Events {
                 member,
+                copy: copy.into(),
                 depfile: depfile.into(),
             }),
-            (None, None) => None,
-            _ => return Err("`--events` and `--depfile` go together".to_owned()),
+            (None, None, None) => None,
+            _ => {
+                return Err("`--events`, `--events-copy` and `--depfile` go together".to_owned());
+            }
         };
         let source_member = match (source, source_member) {
             (Some(source), Some(member)) => {
@@ -227,13 +241,23 @@ pub fn run(args: &Args) -> Result<bool, String> {
     } else {
         cl(&args.command)?
     };
+    let copied = match &args.events {
+        Some(events) => copy_events(events, args.source_member.as_ref(), start)?,
+        None => None,
+    };
     if !succeeded {
         return Ok(false);
     }
     check_outputs(Path::new("/"), &args.outputs, start)?;
     if let Some(events) = &args.events {
         let target = args.target.as_deref().expect("checked when parsed");
-        write_depfile(target, events)?;
+        let copied = copied.ok_or_else(|| {
+            format!(
+                "the compile succeeded but wrote no events to `{}`",
+                events.member
+            )
+        })?;
+        write_depfile(target, events, &copied)?;
     }
     if args.touch {
         let target = Path::new(args.target.as_deref().expect("checked when parsed"));
@@ -248,13 +272,8 @@ pub fn run(args: &Args) -> Result<bool, String> {
 }
 
 /// Checks that each of `outputs` exists under `root` and was changed since
-/// `start`, when the command began, to the second, the most some file
-/// systems keep.
+/// `start`, when the command began.
 fn check_outputs(root: &Path, outputs: &[String], start: SystemTime) -> Result<(), String> {
-    let seconds = |time: SystemTime| {
-        time.duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs())
-    };
     let (mut missing, mut unchanged) = (Vec::new(), Vec::new());
     for output in outputs {
         let name = output_name(output).expect("checked when parsed");
@@ -336,15 +355,47 @@ fn qtemp_source_file(member: &str) -> Option<&str> {
     (is_name(file) && is_name(member)).then_some(file)
 }
 
-fn write_depfile(target: &str, events: &Events) -> Result<(), String> {
-    let copy = events.depfile.with_extension("evfevent");
-    if let Some(dir) = copy.parent() {
+/// The seconds since the epoch at `time`: times are compared to the
+/// second, the most some file systems keep.
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Copies the events the compile wrote to `events.copy`, naming the source
+/// stream file where they name the member it was copied to, and returns
+/// them. If the member wasn't changed since `start`, the compile wrote no
+/// events, and an earlier copy is removed instead.
+fn copy_events(
+    events: &Events,
+    source_member: Option<&SourceMember>,
+    start: SystemTime,
+) -> Result<Option<String>, String> {
+    let written = match fs::metadata(&events.member).and_then(|metadata| metadata.modified()) {
+        Ok(modified) => seconds(modified) >= seconds(start),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!(
+                "can't read when `{}` changed: {err}",
+                events.member
+            ));
+        }
+    };
+    if !written {
+        return match fs::remove_file(&events.copy) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("can't remove `{}`: {err}", events.copy.display()))
+            }
+            _ => Ok(None),
+        };
+    }
+    if let Some(dir) = events.copy.parent() {
         fs::create_dir_all(dir)
             .map_err(|err| format!("can't create `{}`: {err}", dir.display()))?;
     }
     // CPYTOSTMF wants an absolute path, as the job's current directory may
     // not be ours.
-    let copy = absolute(&copy)?;
+    let copy = absolute(&events.copy)?;
     let copied = cl(&format!(
         "CPYTOSTMF FROMMBR({}) TOSTMF({}) STMFOPT(*REPLACE) STMFCCSID(1208)",
         cl_string(&events.member),
@@ -357,8 +408,25 @@ fn write_depfile(target: &str, events: &Events) -> Result<(), String> {
         ));
     }
     let bytes = fs::read(&copy).map_err(|err| format!("can't read `{}`: {err}", copy.display()))?;
-    let files = evfevent::files(&String::from_utf8_lossy(&bytes))
-        .map_err(|err| format!("`{}`: {err}", copy.display()))?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if let Some(source_member) = source_member {
+        let source = absolute(&source_member.source)?;
+        text = evfevent::rename_file(&text, &source_member.member, &source.to_string_lossy())
+            .map_err(|err| format!("`{}`: {err}", copy.display()))?;
+        fs::write(&copy, &text)
+            .map_err(|err| format!("can't write `{}`: {err}", copy.display()))?;
+    }
+    Ok(Some(text))
+}
+
+/// Writes the depfile from the compile's events.
+fn write_depfile(target: &str, events: &Events, copied: &str) -> Result<(), String> {
+    let files =
+        evfevent::files(copied).map_err(|err| format!("`{}`: {err}", events.copy.display()))?;
+    if let Some(dir) = events.depfile.parent() {
+        fs::create_dir_all(dir)
+            .map_err(|err| format!("can't create `{}`: {err}", dir.display()))?;
+    }
     fs::write(&events.depfile, evfevent::depfile(target, &files))
         .map_err(|err| format!("can't write `{}`: {err}", events.depfile.display()))
 }
@@ -469,6 +537,8 @@ mod tests {
                 "/t",
                 "--events",
                 "/e",
+                "--events-copy",
+                ".evfevent/x",
                 "--depfile",
                 "d/x.d",
                 "--",
@@ -484,6 +554,7 @@ mod tests {
                 source_member: None,
                 events: Some(Events {
                     member: "/e".into(),
+                    copy: ".evfevent/x".into(),
                     depfile: "d/x.d".into()
                 }),
                 command: "CRT X".into(),
@@ -501,6 +572,19 @@ mod tests {
             Some("L")
         );
         assert!(parse(&["--target", "/t", "--events", "/e", "--", "X"]).is_err());
+        assert!(
+            parse(&[
+                "--target",
+                "/t",
+                "--events",
+                "/e",
+                "--depfile",
+                "/d",
+                "--",
+                "X"
+            ])
+            .is_err()
+        );
         assert!(parse(&["--target", "/t"]).is_err());
         assert!(parse(&["--target"]).is_err());
         assert!(parse(&["--target", "/t", "--", "a", "b"]).is_err());
@@ -516,6 +600,8 @@ mod tests {
                 "--touch",
                 "--events",
                 "/e",
+                "--events-copy",
+                "/c",
                 "--depfile",
                 "/d",
                 "--",

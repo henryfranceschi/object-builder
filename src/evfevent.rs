@@ -15,7 +15,8 @@
 //! such as the source the SQL precompiler generates. The length allows file
 //! names with spaces.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::ops::Range;
 
 /// A malformed record, with its line number (from 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,10 +49,11 @@ pub fn files(events: &str) -> Result<Vec<String>, ParseError> {
         let Some(rest) = record.strip_prefix("FILEID") else {
             continue;
         };
-        let (name, temporary) = file_id(rest).ok_or_else(|| error("malformed FILEID record"))?;
-        if temporary {
+        let id = file_id(rest).ok_or_else(|| error("malformed FILEID record"))?;
+        if id.temporary {
             continue;
         }
+        let name = id.name(rest);
         let path = member_path(name).unwrap_or_else(|| name.to_owned());
         // Compilers also name their own copies in QTEMP, as `QTEMP/F(M)` or
         // by path, without marking them temporary, and nothing in QTEMP
@@ -72,33 +74,98 @@ fn is_in_qtemp(path: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(QTEMP))
 }
 
-/// The file name and temporary flag of a `FILEID` record, after its type.
-fn file_id(fields: &str) -> Option<(&str, bool)> {
+/// Where the parts of a `FILEID` record, after its type, are in it.
+struct FileId {
+    /// The field giving the name's length.
+    length: Range<usize>,
+    name: Range<usize>,
+    temporary: bool,
+}
+
+impl FileId {
+    fn name<'a>(&self, fields: &'a str) -> &'a str {
+        &fields[self.name.clone()]
+    }
+}
+
+fn file_id(fields: &str) -> Option<FileId> {
+    let offset = |rest: &str| fields.len() - rest.len();
     // The revision, source ID, line and name length.
     let mut rest = fields;
-    let mut length = "";
+    let mut length = 0..0;
     for _ in 0..4 {
         rest = rest.trim_start();
         let end = rest.find(' ')?;
-        length = &rest[..end];
+        length = offset(rest)..offset(rest) + end;
         rest = &rest[end..];
     }
-    let length: usize = length.parse().ok()?;
+    let count: usize = fields[length.clone()].parse().ok()?;
     let rest = rest.strip_prefix(' ')?;
     // The length counts characters, which in a UTF-8 copy may be wider.
     let end = rest
         .char_indices()
-        .nth(length)
+        .nth(count)
         .map_or(rest.len(), |(i, _)| i);
-    if rest[..end].chars().count() != length {
+    if rest[..end].chars().count() != count {
         return None;
     }
-    let (name, after) = rest.split_at(end);
-    let mut after = after.split_whitespace();
+    let name = offset(rest)..offset(rest) + end;
+    let mut after = rest[end..].split_whitespace();
     let _timestamp = after.next()?;
     let temporary = after.next()? == "1";
-    Some((name, temporary))
+    Some(FileId {
+        length,
+        name,
+        temporary,
+    })
 }
+
+/// Gives the file `from` the name `to` in each `FILEID` record of `events`,
+/// leaving the rest as it is. `from` is an IFS path, as [`files`] gives
+/// them, so a member is matched however the compiler named it.
+///
+/// That is for a compile of a copy of a source file, such as a member in
+/// QTEMP for a command that can't read stream files: its events can then
+/// name the file that was copied.
+pub fn rename_file(events: &str, from: &str, to: &str) -> Result<String, ParseError> {
+    let is_member = |path: &str| {
+        path.get(..QSYS.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(QSYS))
+    };
+    let is_from = |path: &str| {
+        if is_member(from) {
+            path.eq_ignore_ascii_case(from)
+        } else {
+            path == from
+        }
+    };
+    let mut out = String::with_capacity(events.len());
+    for (i, record) in events.split_inclusive('\n').enumerate() {
+        let Some(fields) = record.strip_prefix("FILEID") else {
+            out.push_str(record);
+            continue;
+        };
+        let id = file_id(fields).ok_or(ParseError {
+            line: i + 1,
+            message: "malformed FILEID record",
+        })?;
+        let name = id.name(fields);
+        if !is_from(&member_path(name).unwrap_or_else(|| name.to_owned())) {
+            out.push_str(record);
+            continue;
+        }
+        let width = id.length.len();
+        out.push_str("FILEID");
+        out.push_str(&fields[..id.length.start]);
+        write!(out, "{:0width$}", to.chars().count()).unwrap();
+        out.push_str(&fields[id.length.end..id.name.start]);
+        out.push_str(to);
+        out.push_str(&fields[id.name.end..]);
+    }
+    Ok(out)
+}
+
+const QSYS: &str = "/QSYS.LIB/";
 
 /// `/QSYS.LIB/LIB.LIB/FILE.FILE/MBR.MBR` for a name of the form
 /// `LIB/FILE(MBR)`.
@@ -189,6 +256,31 @@ FILEID     0 001 000000 043 /QSYS.LIB/QTEMP.LIB/QSQLTEMP1.FILE/MAIN.MBR 20261130
             })
         );
         assert!(files("FILEID 0 001\n").is_err());
+    }
+
+    #[test]
+    fn renames_a_file() {
+        let events = "\
+TIMESTAMP  0 20261205101500\r
+FILEID     0      001 000000 021 QTEMP/QDDSSRC(SCREEN) 20261205101500 0\r
+ERROR      0 001 1 000003 000001 000003 000001 CPD7812 E 30 018 Keyword not valid.\r
+FILEID     0      002 000000 021 QTEMP/QDDSSRC(OTHER1) 20261205101500 0\r
+FILEEND    0      001 000010\r
+";
+        assert_eq!(
+            rename_file(
+                events,
+                "/QSYS.LIB/QTEMP.LIB/QDDSSRC.FILE/screen.MBR",
+                "/home/me/proj/écran.dspf"
+            )
+            .unwrap(),
+            events.replace("021 QTEMP/QDDSSRC(SCREEN)", "024 /home/me/proj/écran.dspf")
+        );
+        assert_eq!(
+            rename_file(events, "/home/me/x.dspf", "/y").unwrap(),
+            events
+        );
+        assert!(rename_file("FILEID 0 001\n", "/a", "/b").is_err());
     }
 
     #[test]

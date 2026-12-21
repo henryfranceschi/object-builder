@@ -5,6 +5,11 @@
 //! (with `deps = gcc`) rebuilds a module when a file it includes changes.
 //! Ninja runs in the build directory, and keeps depfiles under `deps/`.
 //!
+//! Each compile's events are also kept, in `.evfevent/LIB.NAME.TYPE.evfevent`
+//! in the build directory, whether the compile succeeded or not, for tools
+//! that show their diagnostics: `.evfevent` is the folder IBM's makei
+//! writes them to. The events of objects no longer in the build stay there.
+//!
 //! Ninja also rebuilds a step when its command changes, so changing a
 //! target's options or environment variables rebuilds it, and regenerates `build.ninja` when a build
 //! file changes.
@@ -215,16 +220,14 @@ fn step(w: &mut String, graph: &Graph, step: &Step) -> Result<(), Error> {
 
     let depfile = step.events.as_ref().map(|events| {
         let object = &step.objects()[0];
-        let depfile = format!(
-            "deps/{}/{}.{}.d",
-            object.lib,
-            object.name,
-            object.ty.extension()
-        );
+        let (lib, name, extension) = (&object.lib, &object.name, object.ty.extension());
+        let depfile = format!("deps/{lib}/{name}.{extension}.d");
+        let copy = format!(".evfevent/{lib}.{name}.{extension}.evfevent");
         write!(
             args,
-            " --events {} --depfile {}",
+            " --events {} --events-copy {} --depfile {}",
             shell_quote(&events.path()),
+            shell_quote(&copy),
             shell_quote(&depfile)
         )
         .unwrap();
@@ -402,6 +405,7 @@ mod tests {
                    depfile = deps/PW$$LIB/MAIN.MODULE.d\n  \
                    args = --target '/QSYS.LIB/PW$$LIB.LIB/MAIN.MODULE' --curlib 'PW$$LIB' \
                  --events '/QSYS.LIB/PW$$LIB.LIB/EVFEVENT.FILE/MAIN.MBR' \
+                 --events-copy '.evfevent/PW$$LIB.MAIN.MODULE.evfevent' \
                  --depfile 'deps/PW$$LIB/MAIN.MODULE.d' \
                  -- 'CRTRPGMOD MODULE(PW$$LIB/MAIN) SRCSTMF('\\''/proj/src/main.rpgle'\\'') \
                  OPTION(*EVENTF)'\n\
@@ -557,7 +561,8 @@ mod tests {
              description = CRTCMD L/C\n  \
              depfile = deps/L/C.CMD.d\n  \
              args = --target /QSYS.LIB/L.LIB/C.CMD --curlib L \
-             --events /QSYS.LIB/L.LIB/EVFEVENT.FILE/C.MBR --depfile deps/L/C.CMD.d \
+             --events /QSYS.LIB/L.LIB/EVFEVENT.FILE/C.MBR \
+             --events-copy .evfevent/L.C.CMD.evfevent --depfile deps/L/C.CMD.d \
              -- 'CRTCMD CMD(L/C) SRCSTMF('\\''/proj/c.cmd'\\'') PGM(*LIBL/P) OPTION(*EVENTF)'\n"
         ));
     }
@@ -582,7 +587,8 @@ mod tests {
              depfile = deps/L/D.FILE.d\n  \
              args = --target /QSYS.LIB/L.LIB/D.FILE --curlib L \
              --source /proj/d.dspf --source-member /QSYS.LIB/QTEMP.LIB/QDDSSRC.FILE/D.MBR \
-             --events /QSYS.LIB/L.LIB/EVFEVENT.FILE/D.MBR --depfile deps/L/D.FILE.d \
+             --events /QSYS.LIB/L.LIB/EVFEVENT.FILE/D.MBR \
+             --events-copy .evfevent/L.D.FILE.evfevent --depfile deps/L/D.FILE.d \
              -- 'CRTDSPF FILE(L/D) SRCFILE(QTEMP/QDDSSRC) SRCMBR(D) OPTION(*EVENTF)'\n\
              build stamps/L/D.FILE.fmt: formats /QSYS.LIB/L.LIB/D.FILE\n  \
              description = Checking the record formats of L/D\n  \
